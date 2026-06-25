@@ -1,0 +1,38 @@
+# ─── Python ───────────────────────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# ─── Version Control ──────────────────────────────────────────────────────────
+.git/
+.gitignore
+.gitattributes
+
+# ─── Development / Docs ───────────────────────────────────────────────────────
+tests/
+docs/
+*.md
+!README.md
+
+# ─── OpenCode / Agent work ────────────────────────────────────────────────────
+.omo/
+.ralph/
+*.log
+*.journal
+
+# ─── OS artifacts ─────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ─── Docker / Compose (don't need these inside the image) ─────────────────────
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# ─── Deployment (packaged separately) ─────────────────────────────────────────
+deploy.sh
+laowang3-full.tar.gz

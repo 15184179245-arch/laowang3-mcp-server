@@ -1,0 +1,4 @@
+fastmcp>=3.4,<4
+jieba>=0.42
+pypinyin>=0.49
+sqlite-vec>=0.1.9,<1

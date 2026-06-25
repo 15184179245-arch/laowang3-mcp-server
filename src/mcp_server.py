@@ -5,6 +5,9 @@ import inspect
 from collections import OrderedDict
 from functools import lru_cache
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware, MiddlewareContext
+from fastmcp.tools.base import ToolResult
+from mcp.types import TextContent
 import json as _json
 import jieba, pypinyin
 
@@ -521,7 +524,75 @@ INSTALL_TIPS = {
     "调货": "调货通常2-5天，需要记录客户联系方式以便到货通知。",
 }
 
+# ─── Rate Limiter (Token Bucket, per-session) ──────────────────────────────────
+
+class RateLimiter:
+    def __init__(self, rate: float = 60, per: float = 60):
+        self._disabled = False
+        try:
+            self.rate = rate
+            self.per = per
+            self._buckets: dict[str, tuple[float, float]] = {}
+            self._lock = threading.Lock()
+        except Exception:
+            logging.getLogger(__name__).error("RateLimiter init failed", exc_info=True)
+            self._disabled = True
+
+    def _refill(self, key: str, now: float) -> float:
+        tokens, last_refill = self._buckets.get(key, (self.rate, now))
+        elapsed = now - last_refill
+        tokens = min(self.rate, tokens + elapsed * (self.rate / self.per))
+        self._buckets[key] = (tokens, now)
+        return tokens
+
+    def check(self, key: str) -> tuple[bool, float]:
+        if self._disabled:
+            return True, 0.0
+        try:
+            with self._lock:
+                now = time.time()
+                tokens = self._refill(key, now)
+                if tokens >= 1:
+                    self._buckets[key] = (tokens - 1, now)
+                    return True, 0.0
+                wait = (1 - tokens) * (self.per / self.rate)
+                return False, round(max(1.0, wait), 1)
+        except Exception:
+            return True, 0.0
+
+class RateLimitMiddleware(Middleware):
+    def __init__(self, limiter: RateLimiter):
+        self.limiter = limiter
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext,
+        call_next: callable,
+    ):
+        tool_name = context.message.name
+        if tool_name == "health_check":
+            return await call_next(context)
+
+        if context.fastmcp_context and context.fastmcp_context.session_id:
+            key = context.fastmcp_context.session_id
+        else:
+            key = "default"
+
+        allowed, retry_after = self.limiter.check(key)
+        if not allowed:
+            return ToolResult(
+                content=[TextContent(type="text", text=_json.dumps({
+                    "error": "rate_limit_exceeded",
+                    "retry_after_seconds": retry_after,
+                }))],
+                is_error=True,
+            )
+
+        return await call_next(context)
+
 mcp = FastMCP("老王3.0-五金店")
+_rate_limiter = RateLimiter()
+mcp.add_middleware(RateLimitMiddleware(_rate_limiter))
 START_TIME = time.time()
 _local = threading.local()
 _embedding_model = None
@@ -863,12 +934,8 @@ def _write_usage_log(tool_name, latency, success, keyword, result_count):
     except Exception:
         pass
 
-def _record_usage(data, extra, success=True):
+def _record_usage(tool_name, data, extra, success=True):
     try:
-        caller = inspect.currentframe().f_back.f_back
-        name = caller.f_code.co_name
-        if name.startswith('_err_'):
-            name = caller.f_back.f_code.co_name
         keyword = extra.get('keyword') or extra.get('corrected_keyword') or ''
         result_count = extra.get('total')
         if result_count is None:
@@ -879,19 +946,24 @@ def _record_usage(data, extra, success=True):
             else:
                 result_count = 0
         latency = 0
-        t = threading.Thread(target=_write_usage_log, args=(name, latency, 1 if success else 0, keyword, result_count), daemon=True)
+        t = threading.Thread(target=_write_usage_log, args=(tool_name, latency, 1 if success else 0, keyword, result_count), daemon=True)
         t.start()
     except Exception:
         pass
 
 def _ok(data, **extra):
     _inc_req()
-    _record_usage(data, extra, success=True)
+    name = inspect.currentframe().f_back.f_code.co_name
+    _record_usage(name, data, extra, success=True)
     return {"success": True, "data": data, "error": None, **extra}
 
 def _err(msg, code="UNKNOWN", user_message="系统异常，请稍后再试"):
     _inc_err()
-    _record_usage(None, {}, success=False)
+    caller = inspect.currentframe().f_back
+    name = caller.f_code.co_name
+    if name.startswith('_err_'):
+        name = caller.f_back.f_code.co_name
+    _record_usage(name, None, {}, success=False)
     return {"success": False, "data": None, "error": msg, "error_code": code, "user_message": user_message}
 
 def _err_not_found(msg="没找到"):

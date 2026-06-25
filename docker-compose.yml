@@ -1,0 +1,46 @@
+# =============================================================================
+# 老王3.0 - 五金店AI店员助手 | Docker Compose
+# =============================================================================
+# Start:    docker compose up -d
+# Stop:     docker compose down
+# Logs:     docker compose logs -f
+#
+# The MCP server runs in stdio mode (stdin/stdout transport).
+# OpenClaw agents connect by spawning the container interactively.
+# =============================================================================
+
+services:
+  laowang3-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: laowang3-mcp
+    image: laowang3-mcp:latest
+
+    # MCP stdio transport requires interactive stdin
+    stdin_open: true
+    tty: true
+
+    # Persist SQLite database outside the container
+    volumes:
+      - ./data:/app/data
+
+    # Database path environment variable
+    environment:
+      - DB_PATH=/app/data/wujin.db
+
+    # Self-healing: auto-restart unless explicitly stopped
+    restart: unless-stopped
+
+    # No ports needed — this is a stdio-based MCP server.
+    # To connect: docker exec -i laowang3-mcp python3 src/mcp_server.py
+    # Or in openclaw.json:
+    #   "command": "docker",
+    #   "args": ["exec", "-i", "laowang3-mcp", "python3", "src/mcp_server.py"]
+
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"from src.mcp_server import mcp; print('ok')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
