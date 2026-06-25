@@ -1,6 +1,7 @@
 """老王3.0 MCP Server — 33 tools, 7-layer search, intent expansion, streamable-http on :8766."""
 import sqlite3, time, os, re, sys, threading, logging.handlers
 from typing import Any
+import inspect
 from collections import OrderedDict
 from functools import lru_cache
 from fastmcp import FastMCP
@@ -27,6 +28,47 @@ DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "wuji
 # ─── Search Timeout ───────────────────────────────────────────────────────────
 
 SEARCH_TIMEOUT_SECONDS = 5.0
+
+# ─── LLM Query Rewrite ──────────────────────────────────────────────────────────
+LLM_API_URL = "https://api.siliconflow.cn/v1/chat/completions"
+LLM_API_KEY = "sk-naxovegktcserogeosvtoqghvxccysgmcjheihewhilvalmh"
+LLM_MODEL = "deepseek-ai/DeepSeek-V4-Flash"
+LLM_TIMEOUT = 3.0
+_LLM_REWRITE_CACHE: dict[str, dict] = {}
+_LLM_REWRITE_CACHE_MAX = 1000
+_LLM_REWRITE_LOCK = threading.Lock()
+_LLM_REWRITE_INFLIGHT: set = set()
+
+def _llm_rewrite(keyword: str) -> dict:
+    if not keyword or not keyword.strip():
+        return {"rewrite": [keyword], "verdict": "unknown"}
+    with _LLM_REWRITE_LOCK:
+        if keyword in _LLM_REWRITE_CACHE:
+            return _LLM_REWRITE_CACHE[keyword]
+    if keyword in _LLM_REWRITE_INFLIGHT:
+        return {"rewrite": [keyword], "verdict": "unknown"}
+    _LLM_REWRITE_INFLIGHT.add(keyword)
+    try:
+        import urllib.request as _ur
+        prompt = f'用户说:"{keyword}"\n五金仓库有11655种商品。输出JSON:\n1. rewrite:口语转≤3个标准搜索词数组\n2. verdict:"has"或"none"\n仅输出JSON。示例:{{"rewrite":["角阀","三角阀"],"verdict":"has"}}'
+        body = _json.dumps({"model": LLM_MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 128}).encode()
+        req = _ur.Request(LLM_API_URL, data=body, headers={"Content-Type": "application/json", "Authorization": f"Bearer {LLM_API_KEY}"})
+        resp = _ur.urlopen(req, timeout=LLM_TIMEOUT)
+        text = _json.loads(resp.read())["choices"][0]["message"]["content"]
+        m = re.search(r'\{.*"rewrite".*"verdict".*\}', text, re.DOTALL)
+        if m:
+            data = _json.loads(m.group())
+            result = {"rewrite": data.get("rewrite", [keyword]), "verdict": str(data.get("verdict", "unknown"))}
+            with _LLM_REWRITE_LOCK:
+                if len(_LLM_REWRITE_CACHE) < _LLM_REWRITE_CACHE_MAX:
+                    _LLM_REWRITE_CACHE[keyword] = result
+            return result
+    except Exception:
+        pass
+    finally:
+        _LLM_REWRITE_INFLIGHT.discard(keyword)
+    return {"rewrite": [keyword], "verdict": "unknown"}
+
 
 class SearchTimeoutError(Exception):
     """Raised when a search exceeds the timeout limit."""
@@ -127,190 +169,6 @@ INTENT_MAP = {
     "园艺": ["花园水管", "喷头", "园艺铲", "修枝剪", "花洒"],
 }
 
-# ─── 同义词扩展搜索 ──────────────────────────────────────────────────────────
-# 阀门类、管件类、电气类、工具类、灯具类、建材类、口语化表达
-SYNONYM_MAP = {
-    # 阀门类
-    "球阀": ["球形阀", "球心阀", "法兰球阀", "丝口球阀", "铜球阀", "不锈钢球阀"],
-    "角阀": ["三角阀", "角形阀", "八字阀", "截止角阀", "快开角阀", "铜角阀"],
-    "止回阀": ["逆止阀", "单向阀", "回流阀", "防回流阀", "止逆阀"],
-    "减压阀": ["调压阀", "稳压阀", "压力调节阀"],
-    "安全阀": ["泄压阀", "溢流阀", "安全泄压阀"],
-    "闸阀": ["闸板阀", "闸门阀", "明杆闸阀", "暗杆闸阀"],
-    "蝶阀": ["蝴蝶阀", "对夹蝶阀", "法兰蝶阀"],
-    "截止阀": ["截门", "节流阀"],
-    "电磁阀": ["电磁控制阀", "电动阀", "脉冲电磁阀"],
-    "疏水阀": ["疏水器", "排水阀", "蒸汽疏水阀"],
-    "排污阀": ["排泥阀", "放水阀", "泄水阀"],
-    "调节阀": ["控制阀", "流量调节阀", "温度调节阀"],
-    "针阀": ["针形阀", "微量调节阀"],
-    "隔膜阀": ["膜片阀", "衬胶隔膜阀"],
-    "旋塞阀": ["考克", "旋塞"],
-    "浮球阀": ["浮球", "浮球开关阀"],
-    "排气阀": ["自动排气阀", "放气阀", "暖气排气阀"],
-    # 管件类
-    "PVC管": ["PVC排水管", "PVC给水管", "塑料管", "pvc管材"],
-    "PPR管": ["PPR给水管", "PPR热水管", "PPR冷水管", "热熔管"],
-    "镀锌管": ["镀锌钢管", "白铁管", "镀锌水管"],
-    "不锈钢管": ["不锈钢水管", "304不锈钢管"],
-    "波纹管": ["波纹软管", "PE波纹管", "双壁波纹管"],
-    "弯头": ["90度弯头", "45度弯头", "PVC弯头", "PPR弯头"],
-    "三通": ["三通接头", "PVC三通", "PPR三通", "等径三通", "异径三通"],
-    "直接": ["直接头", "管接头", "PVC直接", "PPR直接", "套管"],
-    "大小头": ["变径", "异径接头", "变径接头"],
-    "管箍": ["卡箍", "管卡", "管夹", "不锈钢管箍"],
-    "法兰": ["法兰盘", "法兰片", "法兰接头"],
-    "丝堵": ["管堵", "丝头堵", "封头", "管帽"],
-    "活接": ["活接头", "由任", "油任"],
-    "水龙头": ["龙头", "水嘴", "水阀", "菜盆龙头", "面盆龙头"],
-    "花洒": ["花洒头", "淋浴花洒", "手持花洒", "顶喷花洒", "淋浴头"],
-    "地漏": ["地漏芯", "防臭地漏", "T型地漏", "深水封地漏"],
-    "下水管": ["下水道管", "排水管", "下水配件"],
-    "存水弯": ["S弯", "P弯", "U型弯", "下水弯管"],
-    "软管": ["不锈钢软管", "编织软管", "进水软管", "热水器软管"],
-    "生料带": ["生胶带", "水胶带", "密封带", "PTFE带"],
-    "玻璃胶": ["硅酮胶", "密封胶", "玻璃密封胶"],
-    # 电气类
-    "空气开关": ["空开", "空气断路器", "微型断路器"],
-    "漏电保护器": ["漏保", "漏电开关", "漏电断路器"],
-    "断路器": ["塑壳断路器", "万能式断路器"],
-    "接触器": ["交流接触器", "直流接触器"],
-    "继电器": ["中间继电器", "时间继电器", "热继电器"],
-    "按钮开关": ["按钮", "启动按钮", "停止按钮", "急停按钮"],
-    "时控开关": ["定时开关", "时间控制器", "定时器"],
-    "配电箱": ["配电柜", "配电箱体", "强电箱", "弱电箱"],
-    "熔断器": ["保险丝", "熔芯"],
-    "电表": ["电能表", "电度表"],
-    "电线": ["电缆线", "护套线", "铜芯线", "BVR线"],
-    "电缆": ["电力电缆", "控制电缆", "通讯电缆"],
-    "插座": ["电源插座", "五孔插座", "16A插座", "工业插座"],
-    "插排": ["排插", "插线板", "接线板", "拖线板"],
-    "接线端子": ["端子", "接线座", "接线排", "端子排"],
-    "线槽": ["走线槽", "电缆槽", "PVC线槽"],
-    "桥架": ["电缆桥架", "槽式桥架", "托盘式桥架"],
-    # 工具类
-    "扳手": ["活动扳手", "开口扳手", "梅花扳手", "套筒扳手"],
-    "螺丝刀": ["起子", "改锥", "一字螺丝刀", "十字螺丝刀"],
-    "钳子": ["尖嘴钳", "钢丝钳", "斜口钳", "剥线钳"],
-    "电钻": ["手电钻", "冲击钻", "充电钻", "电锤"],
-    "切割机": ["角磨机", "砂轮切割机", "型材切割机"],
-    "电焊机": ["焊机", "电弧焊机", "二保焊机"],
-    "锤子": ["铁锤", "羊角锤", "橡胶锤", "大锤"],
-    "锯子": ["手锯", "钢锯", "木工锯"],
-    "卷尺": ["钢卷尺", "皮尺", "测量尺"],
-    "热熔器": ["热熔机", "PPR热熔器", "热熔焊机"],
-    "管钳": ["管子钳", "链钳", "水管钳"],
-    "万用表": ["万能表", "数字万用表"],
-    "试电笔": ["电笔", "测电笔", "感应电笔"],
-    "绝缘胶带": ["电工胶带", "PVC胶带"],
-    "砂纸": ["砂布", "水磨砂纸", "干磨砂纸"],
-    "刷子": ["油漆刷", "排刷", "毛刷", "钢丝刷"],
-    "滚筒": ["油漆滚筒", "滚筒刷", "短毛滚筒"],
-    "钻头": ["麻花钻头", "冲击钻头", "木工钻头", "合金钻头"],
-    # 灯具类
-    "吸顶灯": ["LED吸顶灯", "卧室吸顶灯", "客厅吸顶灯"],
-    "LED灯泡": ["LED球泡", "LED球泡灯", "节能灯泡"],
-    "灯管": ["日光灯管", "LED灯管", "T8灯管", "T5灯管"],
-    "筒灯": ["LED筒灯", "嵌入式筒灯", "防雾筒灯"],
-    "射灯": ["LED射灯", "轨道射灯", "COB射灯"],
-    "投光灯": ["LED投光灯", "泛光灯", "户外投光灯"],
-    "灯带": ["LED灯带", "灯条", "软灯带", "硬灯条"],
-    "平板灯": ["LED面板灯", "集成吊顶灯"],
-    "吊灯": ["吊装灯", "餐厅吊灯", "客厅吊灯"],
-    "壁灯": ["墙壁灯", "LED壁灯"],
-    "浴霸": ["浴霸灯", "风暖浴霸", "灯暖浴霸"],
-    "应急灯": ["消防应急灯", "停电应急灯"],
-    "灯头": ["灯座", "E27灯头", "E14灯头", "灯口"],
-    "灯泡": ["白炽灯泡", "LED灯泡", "节能灯"],
-    "镇流器": ["电子镇流器", "电感镇流器"],
-    "驱动电源": ["LED驱动", "灯驱动", "恒流驱动"],
-    # 建材类
-    "膨胀螺丝": ["膨胀螺栓", "膨胀管", "化学锚栓", "拉爆螺丝"],
-    "自攻螺丝": ["自攻钉", "自钻螺丝", "自钻自攻钉", "干壁钉"],
-    "螺丝": ["螺钉", "螺栓", "机螺丝", "内六角螺丝"],
-    "螺母": ["螺帽", "六角螺母", "锁紧螺母"],
-    "垫圈": ["垫片", "弹垫", "平垫", "弹簧垫圈"],
-    "铆钉": ["抽芯铆钉", "拉铆钉", "击芯铆钉"],
-    "门锁": ["门锁芯", "球形锁", "执手锁", "防盗门锁", "智能锁"],
-    "合页": ["铰链", "门合页", "不锈钢合页", "轴承合页"],
-    "门吸": ["门碰", "地吸", "墙吸", "门挡"],
-    "拉手": ["门拉手", "柜门拉手", "抽屉拉手"],
-    "油漆": ["涂料", "乳胶漆", "墙面漆", "木器漆", "防锈漆"],
-    "腻子粉": ["腻子", "墙面腻子", "耐水腻子"],
-    "水泥": ["硅酸盐水泥", "普通水泥", "快干水泥"],
-    "防水涂料": ["防水材料", "防水卷材", "防水胶"],
-    "密封条": ["门封条", "窗户密封条", "橡胶密封条"],
-    "发泡胶": ["聚氨酯发泡胶", "泡沫填缝剂", "发泡剂"],
-    # 电气安装类（86盒/底盒/线管等）
-    "86盒": ["单86盒", "双86盒", "86型底盒", "86型开关盒", "底盒", "暗盒", "线盒", "接线盒", "开关盒"],
-    "单86盒": ["86盒", "底盒", "暗盒", "线盒", "接线盒", "86型底盒", "开关盒"],
-    "双86盒": ["86盒", "底盒", "暗盒", "线盒", "接线盒", "86型底盒", "开关盒"],
-    "王八盒": ["86盒", "底盒", "暗盒", "线盒", "接线盒", "八角盒"],
-    "底盒": ["86盒", "暗盒", "线盒", "接线盒", "开关盒", "86型底盒"],
-    "接线盒": ["86盒", "底盒", "暗盒", "线盒", "开关盒", "分线盒"],
-    "PVC管": ["PVC线管", "PVC电工管", "PVC穿线管", "阻燃PVC管", "3分PVC管", "4分PVC管", "6分PVC管", "PVC管材"],
-    "管接头": ["直接", "管接", "PVC管接头", "线管接头", "管箍", "直接头", "束节"],
-    "锁扣": ["锁母", "锁紧螺母", "杯梳", "锁扣螺母", "PVC锁扣", "锁头"],
-    "管卡": ["管卡子", "PVC管卡", "线管卡", "管夹", "管卡钉", "骑马卡"],
-    "扣钉": ["管卡钉", "管卡炮钉", "骑马卡钉", "卡钉", "线卡"],
-    "管卡炮钉": ["管卡钉", "扣钉", "炮钉", "卡钉枪钉"],
-    "软管": ["波纹软管", "包塑软管", "蛇皮管", "金属软管", "PVC软管"],
-    "腊管": ["黄腊管", "玻璃纤维管", "绝缘腊管", "腊线管"],
-    "黄腊管": ["腊管", "玻璃纤维管", "绝缘管"],
-    "12腊管": ["黄腊管", "腊管", "玻璃纤维管", "绝缘腊管"],
-    "300*400多媒体": ["多媒体箱", "弱电箱", "信息箱"],
-    "电缆5*10": ["电缆", "电力电缆", "橡套电缆"],
-    "电缆5*10平方": ["电缆", "电力电缆", "橡套电缆"],
-    "BV线 红色": ["电线", "BV单芯铜电线", "红色电线"],
-    "BV线 蓝色": ["电线", "BV单芯铜电线", "蓝色电线"],
-    "BV线 黄色": ["电线", "BV单芯铜电线", "黄色电线"],
-    "护套线2*1.5": ["护套线", "RVV线", "双芯护套线"],
-    "护套线2*1.5平方": ["护套线", "RVV线", "双芯护套线"],
-    "防水包布": ["防水胶布", "防水胶带", "高压胶带", "绝缘防水胶带"],
-    "灯头 灯泡": ["灯头", "灯泡", "螺口灯泡", "灯头灯泡套装"],
-    "多媒体箱": ["弱电箱", "家居布线箱", "信息箱", "多媒体信息箱", "300*400多媒体箱"],
-    "300*400多媒体": ["多媒体箱", "弱电箱", "信息箱", "家居布线箱"],
-    "300×400多媒体": ["多媒体箱", "弱电箱", "信息箱", "家居布线箱"],
-    "300*400多媒体箱": ["多媒体箱", "弱电箱", "信息箱"],
-    "配电箱": ["电箱", "暗装电箱", "明装电箱", "强电箱", "照明箱", "PZ30", "暗箱电箱"],
-    "电箱": ["配电箱", "照明箱", "暗装箱", "PZ30箱"],
-    "电缆": ["电力电缆", "橡套电缆", "KVVP电缆", "控制电缆", "YJV电缆"],
-    "电缆5*10": ["电缆", "电力电缆", "橡套电缆"],
-    "网线": ["超五类网线", "六类网线", "网络线", "八芯网线", "双绞线"],
-    "防水包布": ["防水胶布", "防水胶带", "高压胶带", "自粘胶带", "绝缘防水胶带"],
-    "灯头 灯泡": ["灯头", "灯泡", "螺口灯泡", "灯头灯泡套装"],
-    "灯头": ["灯泡", "灯座", "E27灯头", "螺口灯泡"],
-    "护套线": ["RVV线", "护套电缆", "平行护套线", "双芯护套线"],
-    "暗箱电箱": ["配电箱", "暗装电箱", "暗装箱", "电箱", "照明箱"],
-    "断路器": ["微型断路器", "空开", "空气开关", "小型断路器"],
-    "断路器2P": ["断路器", "空开", "空气开关", "2P断路器", "小型断路器"],
-    "漏电保护": ["漏保", "漏电开关", "漏电断路器", "漏电保护器"],
-    "单匹漏电保护": ["漏保", "漏电保护器", "漏电开关", "1P漏电", "单极漏电"],
-    "单匹漏电保护 40A": ["漏保", "漏电保护器", "漏电开关", "1P漏电", "单极漏电"],
-    "BV线": ["电线", "铜芯线", "BV电线", "硬线"],
-    "BV线 红色": ["电线", "铜芯线", "红色电线", "红线"],
-    # 口语化
-    "龙头": ["水龙头", "水阀", "水嘴"],
-    "管子": ["PVC管", "塑料管", "下水管"],
-    "水管": ["PPR管", "热水管", "冷水管"],
-    "开关": ["空气开关", "空开", "电闸"],
-    "起子": ["螺丝刀", "改锥", "螺丝批"],
-    "灯": ["灯泡", "电灯", "灯珠"],
-    "日光灯": ["灯管", "灯棍"],
-    "LED": ["LED灯", "节能灯"],
-    "线": ["电线", "铜线"],
-    "插排": ["插座", "插线板", "排插"],
-    "阀": ["阀门", "水阀", "开关阀"],
-    "喷头": ["花洒", "淋浴头"],
-    "膨胀": ["膨胀螺丝", "涨塞", "塑料涨塞"],
-    "胶": ["玻璃胶", "硅胶", "密封胶"],
-    "漆": ["油漆", "涂料"],
-    "尺": ["卷尺", "米尺", "量尺"],
-    "锤": ["锤子", "榔头", "铁锤头"],
-    "梯": ["梯子", "人字梯"],
-    "锁": ["门锁", "锁头"],
-}
-
 # ─── 分类关键词映射（用于推断搜索词所属类别） ─────────────────────────────────
 CATEGORY_KEYWORDS = {
     "阀门类": ["阀", "球阀", "角阀", "止回阀", "减压阀", "闸阀", "蝶阀", "截止阀",
@@ -357,11 +215,11 @@ SYNONYM_EXPANSIONS = {
     # 弯头/三通/管箍
     "弯管": "弯头", "90度弯头": "弯头", "45度弯头": "弯头",
     "三叉": "三通", "三通接头": "三通",
-    "管卡": "管箍", "管夹": "管箍", "管接头": "管箍",
+    "管卡": "管箍", "管夹": "管箍", "管接头": "管箍", "管卡炮钉": "管卡钉",
     # 电气类
     "电线": "电线", "电缆线": "电线", "家用电线": "电线",
-    "漏电开关": "漏电保护器", "空气开关": "断路器", "空开": "断路器",
-    "插头": "插座", "排插": "插座", "插线板": "插座", "接线板": "插座",
+    "漏电开关": "漏电保护器", "空气开关": "断路器", "空开": "断路器", "断路器2P": "小型断路器",
+    "插头": "插座", "排插": "插座", "插线板": "插排|插座", "接线板": "插座",
     "电灯开关": "开关", "墙壁开关": "开关",
     # 灯具类
     "灯泡": "灯泡", "电灯泡": "灯泡", "led灯泡": "LED灯泡",
@@ -399,7 +257,8 @@ SYNONYM_EXPANSIONS = {
     # 水表/电表
     "水表": "水表", "电表": "电表", "气表": "气表", "燃气表": "气表",
     # 电工穿管/线管配件
-    "单86盒": "86盒", "双86盒": "86盒", "王八盒": "86盒",
+        "单86盒": "86盒",
+    "双86盒": "86组合线盒", "王八盒": "86盒",
     "12腊管": "黄腊管",
     "300*400多媒体": "多媒体箱", "300×400多媒体": "多媒体箱", "300*400多媒体箱": "多媒体箱",
     "300*400": "多媒体箱", "300×400": "多媒体箱",
@@ -570,8 +429,11 @@ def _build_synonym_index():
     _direct = {}  # exact key match
     _reverse = {}  # value -> key (for reverse lookup)
     for k, v in SYNONYM_EXPANSIONS.items():
-        _direct.setdefault(k, []).append(v)
-        _reverse.setdefault(v, []).append(k)
+        for val in v.split("|"):
+            val = val.strip()
+            if val:
+                _direct.setdefault(k, []).append(val)
+                _reverse.setdefault(val, []).append(k)
     # Build substring match index: for each key, find all keys that contain it or are contained
     _substring = {}
     all_keys = list(SYNONYM_EXPANSIONS.keys())
@@ -820,6 +682,21 @@ def db_warmup():
         except Exception:
             pass
     # Load SQLite correction data into memory dicts (extends hardcoded ones)
+    # Usage statistics table
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS usage_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tool_name TEXT,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            latency_ms INTEGER DEFAULT 0,
+            success INTEGER DEFAULT 1,
+            keyword TEXT DEFAULT '',
+            result_count INTEGER DEFAULT 0
+        )
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_usage_tool ON usage_stats(tool_name)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_usage_time ON usage_stats(timestamp)")
+    db.commit()
     _load_corrections_from_db(db)
 
 def _load_corrections_from_db(db):
@@ -886,7 +763,7 @@ def _index_vectors():
     indexed = db.execute("SELECT COUNT(*) FROM products_vec").fetchone()[0]
     print(f"  [vector] Indexed {indexed}/{len(rows)} products", file=sys.stderr)
 
-def _vector_search(kw: str, limit: int) -> list[dict]:
+def _vector_search(kw: str, limit: int, max_distance: float = 0.57) -> list[dict]:
     """KNN semantic search via sqlite-vec. Returns [] if unavailable or no matches."""
     if not _HAVE_SQLITE_VEC or not _HAVE_FASTEMBED:
         return []
@@ -906,7 +783,6 @@ def _vector_search(kw: str, limit: int) -> list[dict]:
             "ORDER BY v.distance",
             (query_vec, limit * 2)
         ).fetchall()
-        max_distance = 0.57
         results = []
         for r in rows:
             d = dict(r)
@@ -918,14 +794,14 @@ def _vector_search(kw: str, limit: int) -> list[dict]:
     except Exception:
         return []
 
-def _vector_search_with_timeout(kw: str, limit: int, timeout: float = 3.0) -> list[dict]:
+def _vector_search_with_timeout(kw: str, limit: int, timeout: float = 3.0, max_distance: float = 0.57) -> list[dict]:
     """Vector search with timeout protection. Returns [] if timeout or unavailable."""
     import concurrent.futures
     if not _HAVE_SQLITE_VEC or not _HAVE_FASTEMBED:
         return []
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(_vector_search, kw, limit)
+            future = executor.submit(_vector_search, kw, limit, max_distance)
             return future.result(timeout=timeout)
     except (concurrent.futures.TimeoutError, Exception):
         return []
@@ -975,12 +851,47 @@ def _inc_err():
     with _metrics_lock:
         _error_count += 1
 
+def _write_usage_log(tool_name, latency, success, keyword, result_count):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute(
+            "INSERT INTO usage_stats(tool_name, latency_ms, success, keyword, result_count) VALUES (?,?,?,?,?)",
+            (tool_name, latency, success, keyword, result_count)
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+def _record_usage(data, extra, success=True):
+    try:
+        caller = inspect.currentframe().f_back.f_back
+        name = caller.f_code.co_name
+        if name.startswith('_err_'):
+            name = caller.f_back.f_code.co_name
+        keyword = extra.get('keyword') or extra.get('corrected_keyword') or ''
+        result_count = extra.get('total')
+        if result_count is None:
+            if isinstance(data, list):
+                result_count = len(data)
+            elif isinstance(data, dict):
+                result_count = len(data.get('products', data.get('results', data.get('data', []))))
+            else:
+                result_count = 0
+        latency = 0
+        t = threading.Thread(target=_write_usage_log, args=(name, latency, 1 if success else 0, keyword, result_count), daemon=True)
+        t.start()
+    except Exception:
+        pass
+
 def _ok(data, **extra):
     _inc_req()
+    _record_usage(data, extra, success=True)
     return {"success": True, "data": data, "error": None, **extra}
 
 def _err(msg, code="UNKNOWN", user_message="系统异常，请稍后再试"):
     _inc_err()
+    _record_usage(None, {}, success=False)
     return {"success": False, "data": None, "error": msg, "error_code": code, "user_message": user_message}
 
 def _err_not_found(msg="没找到"):
@@ -1109,79 +1020,138 @@ def _rank_results(results: list[dict[str, Any]], keyword: str) -> list[dict[str,
 
     return sorted(results, key=_score, reverse=True)
 
+def _is_relevant_result(item: dict, keyword: str) -> bool:
+    kw_lower = keyword.lower()
+    name = (item.get("name") or "").lower()
+    spec = (item.get("spec") or "").lower()
+    desc = (item.get("description") or "").lower()
+    category = (item.get("category") or "").lower()
+    if kw_lower in name or kw_lower in spec or kw_lower in desc or kw_lower in category:
+        return True
+    for token in jieba.lcut(keyword):
+        token = token.strip().lower()
+        if len(token) < 2: continue
+        if token in name or token in spec or token in desc:
+            return True
+    return False
+
+
+def _fts5_safe_query(kw: str) -> str:
+    safe = kw.replace("*", " ").replace("x", " ").replace("×", " ").replace("\"", " ")
+    return " OR ".join(safe.split())
+
+_RECURSION_GUARD: set = set()
 
 def _search_single(keyword: str, limit: int) -> list[dict[str, Any]]:
-    """7-layer search degradation chain with LRU cache and relevance ranking."""
+    """8-layer search degradation chain with LRU cache and relevance ranking."""
     kw = _normalize_keyword(keyword)
     if not kw:
         return []
-    # Check process-level LRU cache first
-    ck = _cache_key(kw, limit)
-    cached = _search_cache.get(ck)
-    if cached is not None:
-        return cached
-    db = get_db()
-    # 1: Exact match — split OR into two queries to use idx_products_name / idx_products_barcode
-    #    (SQLite cannot use indexes efficiently with OR across different columns)
-    r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
-    if not r:
-        r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE barcode=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
-    if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
-    # 2: LIKE fuzzy (name, spec, barcode) — split OR for index usage
-    r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
-    if not r:
-        r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE spec LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
-    if not r:
-        r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE barcode LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
-    if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
-    # 3 + 3.5: FTS5 + Vector semantic search (RRF fusion)
-    fts_results = []
+    if kw in _RECURSION_GUARD:
+        return []
+    _RECURSION_GUARD.add(kw)
     try:
-        pcols = ",".join(f"p.{c}" for c in _SEARCH_COLS.split(","))
-        fts_results = _rows(db.execute(f"SELECT {pcols} FROM products p JOIN products_fts f ON p.id=f.rowid WHERE products_fts MATCH ? ORDER BY rank LIMIT ?", (" OR ".join(kw.split()), limit)).fetchall())
-    except Exception:
-        pass
-    vec_results = _vector_search_with_timeout(kw, limit, timeout=3.0)
-    if fts_results or vec_results:
-        result = _rrf_fuse(fts_results, vec_results, limit)
-        result = _rank_results(result, kw)
-        _search_cache.put(ck, result)
-        return result
-    # 4: Pinyin full — uses idx_products_pinyin
-    kw_py = _cached_pinyin(kw)
-    if kw_py:
-        r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE pinyin LIKE ? LIMIT ?", (f"%{kw_py}%", limit)).fetchall())
+        ck = _cache_key(kw, limit)
+        cached = _search_cache.get(ck)
+        if cached is not None:
+            return cached
+        db = get_db()
+        # LLM query rewrite (skip if already rewriting to prevent recursion)
+        llm_r = _llm_rewrite(kw)
+        if llm_r["verdict"] == "none":
+            _search_cache.put(ck, [])
+            return []
+        terms = llm_r.get("rewrite", [kw])
+        if terms != [kw]:
+            for term in terms:
+                if term == kw: continue
+                r = _search_single(term, limit)
+                if r:
+                    r = _rank_results(r, kw)
+                    _search_cache.put(ck, r)
+                    return r
+        # 1: Exact match
+        r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
         if not r:
-            # Try without spaces (for input like 'shengliaodai' matching 'sheng liao dai')
-            kw_py_nospace = kw_py.replace(" ", "")
-            if kw_py_nospace != kw_py:
-                r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE REPLACE(pinyin,' ','') LIKE ? LIMIT ?", (f"%{kw_py_nospace}%", limit)).fetchall())
+            r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE barcode=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
         if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
-    # 5: Pinyin initials — uses idx_products_initials
-    kw_init = _cached_pinyin_initials(kw)
-    if kw_init:
-        r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE initials LIKE ? LIMIT ?", (f"%{kw_init}%", limit)).fetchall())
+        # 2: LIKE fuzzy (name, spec, barcode)
+        r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
+        if not r:
+            r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE spec LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
+        if not r:
+            r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE barcode LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
         if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
-    # 6: Category (case-insensitive) — uses idx_products_category
-    r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE category=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
-    if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
-    # 7: AI fuzzy via jieba
-    seen, combined = set(), []
-    for token in jieba.lcut(kw):
-        token = token.strip()
-        if len(token) < 2: continue
-        for col in ("name", "spec", "description"):
-            for rr in db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE {col} LIKE ? LIMIT ?", (f"%{token}%", limit)).fetchall():
+        # 3: Colloquial expansion (俗语→标准, e.g. 王八盒→86盒, 三角阀→角阀)
+        seen = set()
+        combined = []
+        for term in _expand_colloquial(kw):
+            if term == kw: continue
+            for rr in _search_single(term, limit):
                 if rr["id"] not in seen:
                     seen.add(rr["id"])
-                    combined.append(dict(rr))
+                    combined.append(rr)
             if len(combined) >= limit:
-                ranked = _rank_results(combined[:limit], kw)
-                _search_cache.put(ck, ranked)
-                return ranked
-    ranked = _rank_results(combined[:limit], kw)
-    _search_cache.put(ck, ranked)
-    return ranked
+                break
+        if combined:
+            combined = _rank_results(combined[:limit], kw)
+            _search_cache.put(ck, combined)
+            return combined
+        # 4: FTS5 full-text search → if relevant results, fuse with vector via RRF
+        fts_results = []
+        try:
+            pcols = ",".join(f"p.{c}" for c in _SEARCH_COLS.split(","))
+            fts_results = _rows(db.execute(f"SELECT {pcols} FROM products p JOIN products_fts f ON p.id=f.rowid WHERE products_fts MATCH ? ORDER BY rank LIMIT ?", (_fts5_safe_query(kw), limit)).fetchall())
+        except Exception:
+            pass
+        fts_results = [r for r in fts_results if _is_relevant_result(r, kw)]
+        if fts_results:
+            vec_results = _vector_search_with_timeout(kw, limit, timeout=3.0)
+            result = _rrf_fuse(fts_results, vec_results, limit)
+            result = _rank_results(result, kw)
+            _search_cache.put(ck, result)
+            return result
+        # 5: Pinyin full
+        kw_py = _cached_pinyin(kw)
+        if kw_py:
+            r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE pinyin LIKE ? LIMIT ?", (f"%{kw_py}%", limit)).fetchall())
+            if not r:
+                kw_py_nospace = kw_py.replace(" ", "")
+                if kw_py_nospace != kw_py:
+                    r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE REPLACE(pinyin,' ','') LIKE ? LIMIT ?", (f"%{kw_py_nospace}%", limit)).fetchall())
+            if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
+        # 6: Pinyin initials — exact or prefix match only; skip for CJK queries
+        kw_init = _cached_pinyin_initials(kw)
+        if kw_init and not re.search(r'[\u4e00-\u9fff]', kw):
+            r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE initials=? OR initials LIKE ? LIMIT ?", (kw_init, f"{kw_init} %", limit)).fetchall())
+            if not r:
+                r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE initials LIKE ? LIMIT ?", (f"{kw_init}%", limit)).fetchall())
+            if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
+        # 7: Category
+        r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE category=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
+        if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
+        # 8: AI fuzzy via jieba
+        seen, combined = set(), []
+        for token in jieba.lcut(kw):
+            token = token.strip()
+            if len(token) < 2: continue
+            for col in ("name", "spec", "description"):
+                for rr in db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE {col} LIKE ? LIMIT ?", (f"%{token}%", limit)).fetchall():
+                    if rr["id"] not in seen:
+                        seen.add(rr["id"])
+                        combined.append(dict(rr))
+                if len(combined) >= limit:
+                    ranked = _rank_results(combined[:limit], kw)
+                    _search_cache.put(ck, ranked)
+                    return ranked
+        ranked = _rank_results(combined[:limit], kw)
+        if ranked:
+            _search_cache.put(ck, ranked)
+            return ranked
+        _search_cache.put(ck, [])
+        return []
+    finally:
+        _RECURSION_GUARD.discard(kw)
 
 def _intent_search(keyword: str, limit: int) -> list[dict[str, Any]]:
     for pattern in INTENT_MAP:
@@ -1198,24 +1168,6 @@ def _intent_search(keyword: str, limit: int) -> list[dict[str, Any]]:
     return _search_single(keyword, limit)
 
 # ─── "不能说没有" Helper Functions ─────────────────────────────────────────────
-
-def _expand_search(kw: str) -> list[str]:
-    """搜索同义词扩展：先用SYNONYM_MAP(标准→相关), 再用SYNONYM_EXPANSIONS(口语→标准)。"""
-    kw_lower = kw.lower()
-    expanded = set()
-    # 精确匹配（标准→相关）
-    if kw in SYNONYM_MAP:
-        expanded.update(SYNONYM_MAP[kw])
-    # 子串匹配
-    for key, synonyms in SYNONYM_MAP.items():
-        if kw in key or key in kw:
-            expanded.update(synonyms)
-            expanded.add(key)
-    # 口语→标准扩展
-    colloq = _expand_colloquial(kw)
-    expanded.update(colloq)
-    expanded.discard(kw)
-    return list(expanded)
 
 def _infer_category(kw: str) -> str | None:
     """从搜索词推断所属类别。返回最匹配的类别名，或None。"""
@@ -1287,25 +1239,8 @@ def search_products(keyword: str, limit: int = 10) -> dict:
         if not keyword or not keyword.strip(): return _ok([])
         kw = keyword.strip()
         corrected_kw, correction_hint = _correct_search_query(kw)
-        expanded_terms = _expand_search(corrected_kw)
-        if corrected_kw != kw and corrected_kw not in expanded_terms:
-            expanded_terms.insert(0, corrected_kw)
-        seen = set()
-        combined = []
-        deadline = time.time() + SEARCH_TIMEOUT_SECONDS
-
-        for term in expanded_terms:
-            if time.time() > deadline:
-                break
-            for r in _intent_search(term, limit):
-                if r["id"] not in seen:
-                    seen.add(r["id"])
-                    r["_search_term"] = term
-                    combined.append(r)
-            if len(combined) >= limit:
-                break
-
-        return _ok(combined[:limit], total=len(combined[:limit]), keyword=kw, corrected_keyword=corrected_kw, correction_hint=correction_hint, expanded_terms=expanded_terms)
+        combined = _intent_search(corrected_kw, limit)
+        return _ok(combined[:limit], total=len(combined[:limit]), keyword=kw, corrected_keyword=corrected_kw, correction_hint=correction_hint)
     except Exception as e: return _err(str(e))
 
 @mcp.tool(description="不能说没有：7层降级搜索，永不拒客。店有→替代→语义→同义词→分类→热门→调货")
@@ -1376,7 +1311,7 @@ def never_say_no(keyword: str, limit: int = 5) -> dict:
                 pcols = ",".join(f"p.{c}" for c in _SEARCH_COLS.split(","))
                 fts_results = _rows(db.execute(
                     f"SELECT {pcols} FROM products p JOIN products_fts f ON p.id=f.rowid WHERE products_fts MATCH ? ORDER BY rank LIMIT ?",
-                    (" OR ".join(kw.split()), limit)
+                    (_fts5_safe_query(kw), limit)
                 ).fetchall())
             except Exception:
                 pass
@@ -1395,16 +1330,16 @@ def never_say_no(keyword: str, limit: int = 5) -> dict:
                 }
                 return _ok(result)
 
-        # Layer 4: Synonym expansion search — skip if near deadline
+        # Layer 4: Colloquial expansion (俗语→标准映射, e.g. 王八盒→86盒)
         if time.time() < deadline:
-            synonyms = _expand_search(kw)
-            if synonyms:
+            colloq = [t for t in _expand_colloquial(kw) if t != kw]
+            if colloq:
                 seen, syn_results = set(), []
-                for syn in synonyms[:10]:  # 最多扩展10个同义词
-                    for r in _search_single(syn, limit):
+                for term in colloq[:10]:
+                    for r in _search_single(term, limit):
                         if r["id"] not in seen:
                             seen.add(r["id"])
-                            r["_source"] = f"synonym:{syn}"
+                            r["_source"] = f"colloquial:{term}"
                             syn_results.append(r)
                     if len(syn_results) >= limit:
                         break
@@ -1414,7 +1349,7 @@ def never_say_no(keyword: str, limit: int = 5) -> dict:
                         "level": "同义词匹配",
                         "message": f"「{kw}」没找到，但同类型产品有：",
                         "products": syn_results[:limit],
-                        "reason": f"根据同义词「{'、'.join(synonyms[:5])}」匹配",
+                        "reason": f"根据俗语「{'、'.join(colloq[:5])}」匹配",
                         "note": "这些是同类产品，功能相近",
                         "correction_hint": correction_hint,
                     }
@@ -1494,25 +1429,16 @@ def check_stock(name: str, spec: str = "", qty: int = 1) -> dict:
 @mcp.tool(description="Calculate price quote for a product")
 def calculate_price(name: str, spec: str, qty: int = 1) -> dict:
     try:
-        # 使用完整搜索管道（纠错→同义词扩展→意图搜索→多层降级）
-        corrected_kw, _ = _correct_search_query(name)
-        expanded_terms = _expand_search(corrected_kw or name)
-        all_terms = [name]
-        if corrected_kw and corrected_kw != name:
-            all_terms.append(corrected_kw)
-        all_terms.extend(t for t in expanded_terms if t not in all_terms)
-        if spec:
-            all_terms.append(f"{name} {spec}")
-            all_terms.append(spec)
-        seen_ids = set()
-        results = []
-        for term in all_terms:
-            for r in _intent_search(term, 5):
-                if r["id"] not in seen_ids:
-                    seen_ids.add(r["id"])
-                    results.append(r)
-            if len(results) >= 3:
-                break
+        results = _search_single(name, 5)
+        if not results:
+            corrected_kw, _ = _correct_search_query(name)
+            if corrected_kw and corrected_kw != name:
+                results = _search_single(corrected_kw, 5)
+        if spec and results:
+            # Prefer exact spec match
+            exact_spec = [r for r in results if spec in (r.get("spec") or "") or spec in (r.get("name") or "")]
+            if exact_spec:
+                results = exact_spec
         if not results:
             return _err_not_found(f"未找到产品 {name} {spec}")
         r = results[0]
@@ -1640,24 +1566,15 @@ def batch_price(items: list) -> dict:
         results = []; gt = 0.0
         for item in items:
             name = item.get("name", ""); spec = item.get("spec", ""); qty = item.get("qty", 1)
-            # 使用完整搜索管道（纠错→同义词扩展→意图搜索→多层降级）
-            corrected_kw, _ = _correct_search_query(name)
-            expanded_terms = _expand_search(corrected_kw or name)
-            all_terms = [name]
-            if corrected_kw and corrected_kw != name:
-                all_terms.append(corrected_kw)
-            all_terms.extend(t for t in expanded_terms if t not in all_terms)
-            if spec:
-                all_terms.append(f"{name} {spec}")
-            seen_ids = set()
-            rows_list = []
-            for term in all_terms:
-                for r in _intent_search(term, 5):
-                    if r["id"] not in seen_ids:
-                        seen_ids.add(r["id"])
-                        rows_list.append(r)
-                if len(rows_list) >= 3:
-                    break
+            rows_list = _search_single(name, 3)
+            if not rows_list:
+                corrected_kw, _ = _correct_search_query(name)
+                if corrected_kw and corrected_kw != name:
+                    rows_list = _search_single(corrected_kw, 3)
+            if spec and rows_list:
+                exact = [r for r in rows_list if spec in (r.get("spec") or "") or spec in (r.get("name") or "")]
+                if exact:
+                    rows_list = exact
             row = rows_list[0] if rows_list else None
             if row:
                 st = round(row["sell_price"] * qty, 2); gt += st
@@ -1675,16 +1592,13 @@ def format_quote(items: list) -> dict:
         for item in items:
             nm = item.get("name", ""); sp = item.get("spec", ""); qty = item.get("qty", 1); pr = item.get("unit_price")
             if pr is None:
-                corrected_kw, _ = _correct_search_query(nm)
-                expanded = _expand_search(corrected_kw or nm)
-                all_terms = [nm]
-                if corrected_kw and corrected_kw != nm: all_terms.append(corrected_kw)
-                all_terms.extend(t for t in expanded if t not in all_terms)
-                found_r = None
-                for term in all_terms:
-                    rows = _intent_search(term, 1)
-                    if rows: found_r = rows[0]; break
-                r = found_r
+                rows = _search_single(nm, 1)
+                r = rows[0] if rows else None
+                if not r:
+                    corrected_kw, _ = _correct_search_query(nm)
+                    if corrected_kw and corrected_kw != nm:
+                        rows = _search_single(corrected_kw, 1)
+                        r = rows[0] if rows else None
                 pr = r["sell_price"] if r else 0; unit = r["unit"] if r else "个"
             else:
                 rows = _search_single(nm, 1)
