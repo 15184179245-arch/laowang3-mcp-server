@@ -1,4 +1,4 @@
-"""老王3.0 MCP Server — 33 tools, 7-layer search, intent expansion, streamable-http on :8766."""
+"""老王3.0 MCP Server — 34 tools, 7-layer search, intent expansion, streamable-http on :18766."""
 import sqlite3, time, os, re, sys, threading, logging.handlers
 from typing import Any
 import inspect
@@ -10,23 +10,27 @@ from fastmcp.tools.base import ToolResult
 from mcp.types import TextContent
 import json as _json
 import jieba, pypinyin
+import hashlib
+from starlette.applications import Starlette
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+from starlette.responses import JSONResponse
+from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import Request
+# jieba custom dictionary for hardware terms (prevent mis-splitting)
+for _w in ("生料带", "灯带头", "灯头", "防水胶布", "大卷", "燕尾螺丝", "燕尾钉",
+           "热水管", "气管快速接头", "冲击钻头", "护套线", "插线板",
+           "漏电保护器", "断路器", "轨道插座", "脚手架", "木螺丝",
+           "电池", "投光灯", "平板灯", "筒灯", "射灯", "吸顶灯",
+           "空开", "漏保", "时控开关", "声控开关", "触摸开关",
+           "网线", "电话线", "电线BV", "电缆线"):
+    jieba.add_word(_w, freq=200, tag="n")
 
-# Vector search dependencies (optional — server works without them)
-try:
-    from fastembed import TextEmbedding
-    _HAVE_FASTEMBED = True
-except ImportError:
-    _HAVE_FASTEMBED = False
-    TextEmbedding = None
-
-try:
-    import sqlite_vec
-    _HAVE_SQLITE_VEC = True
-except ImportError:
-    _HAVE_SQLITE_VEC = False
-    sqlite_vec = None
+# Vector search was removed — too unreliable for hardware domain. Kept DB table, not used.
 
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "wujin.db")
+APP_DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "laowang_app.db")
 
 # ─── Search Timeout ───────────────────────────────────────────────────────────
 
@@ -36,14 +40,35 @@ SEARCH_TIMEOUT_SECONDS = 5.0
 LLM_API_URL = "https://api.siliconflow.cn/v1/chat/completions"
 LLM_API_KEY = "sk-naxovegktcserogeosvtoqghvxccysgmcjheihewhilvalmh"
 LLM_MODEL = "deepseek-ai/DeepSeek-V4-Flash"
-LLM_TIMEOUT = 3.0
+LLM_FALLBACK_MODEL = "Qwen/Qwen3-VL-30B-A3B-Instruct"
+LLM_TIMEOUT = 25.0
 _LLM_REWRITE_CACHE: dict[str, dict] = {}
 _LLM_REWRITE_CACHE_MAX = 1000
 _LLM_REWRITE_LOCK = threading.Lock()
 _LLM_REWRITE_INFLIGHT: set = set()
 
+_REWRITE_PROMPT = '用户说:"{}\"\n五金仓库有11655种商品。输出JSON:\n1. rewrite:口语转≤3个标准搜索词数组\n2. verdict:"has"或"none"\n仅输出JSON。示例:{{"rewrite":["角阀","三角阀"],"verdict":"has"}}'
+_REWRITE_FALLBACK_PROMPT = '用户说:"{}"\n五金仓库有11655种商品。输出JSON:\n1. rewrite:口语转≤3个标准搜索词\n2. verdict:"has"或"none"\n仅输出JSON，不要多余文字。'
+
+def _llm_rewrite_call(model: str, prompt: str) -> dict | None:
+    try:
+        import urllib.request as _ur
+        body = _json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 128}).encode()
+        req = _ur.Request(LLM_API_URL, data=body, headers={"Content-Type": "application/json", "Authorization": f"Bearer {LLM_API_KEY}"})
+        resp = _ur.urlopen(req, timeout=LLM_TIMEOUT)
+        text = _json.loads(resp.read())["choices"][0]["message"]["content"]
+        m = re.search(r'\{.*"rewrite".*"verdict".*\}', text, re.DOTALL)
+        if m:
+            data = _json.loads(m.group())
+            return {"rewrite": data.get("rewrite", []), "verdict": str(data.get("verdict", "unknown"))}
+    except Exception:
+        pass
+    return None
+
 def _llm_rewrite(keyword: str) -> dict:
     if not keyword or not keyword.strip():
+        return {"rewrite": [keyword], "verdict": "unknown"}
+    if not LLM_API_KEY:
         return {"rewrite": [keyword], "verdict": "unknown"}
     with _LLM_REWRITE_LOCK:
         if keyword in _LLM_REWRITE_CACHE:
@@ -52,16 +77,14 @@ def _llm_rewrite(keyword: str) -> dict:
         return {"rewrite": [keyword], "verdict": "unknown"}
     _LLM_REWRITE_INFLIGHT.add(keyword)
     try:
-        import urllib.request as _ur
-        prompt = f'用户说:"{keyword}"\n五金仓库有11655种商品。输出JSON:\n1. rewrite:口语转≤3个标准搜索词数组\n2. verdict:"has"或"none"\n仅输出JSON。示例:{{"rewrite":["角阀","三角阀"],"verdict":"has"}}'
-        body = _json.dumps({"model": LLM_MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 128}).encode()
-        req = _ur.Request(LLM_API_URL, data=body, headers={"Content-Type": "application/json", "Authorization": f"Bearer {LLM_API_KEY}"})
-        resp = _ur.urlopen(req, timeout=LLM_TIMEOUT)
-        text = _json.loads(resp.read())["choices"][0]["message"]["content"]
-        m = re.search(r'\{.*"rewrite".*"verdict".*\}', text, re.DOTALL)
-        if m:
-            data = _json.loads(m.group())
-            result = {"rewrite": data.get("rewrite", [keyword]), "verdict": str(data.get("verdict", "unknown"))}
+        result = _llm_rewrite_call(LLM_MODEL, _REWRITE_PROMPT.format(keyword))
+        if result is None:
+            result = _llm_rewrite_call(LLM_FALLBACK_MODEL, _REWRITE_FALLBACK_PROMPT.format(keyword))
+        if result and result.get("rewrite"):
+            if isinstance(result["rewrite"], str):
+                result["rewrite"] = [result["rewrite"]]
+            elif not isinstance(result["rewrite"], list):
+                result["rewrite"] = [str(result["rewrite"])]
             with _LLM_REWRITE_LOCK:
                 if len(_LLM_REWRITE_CACHE) < _LLM_REWRITE_CACHE_MAX:
                     _LLM_REWRITE_CACHE[keyword] = result
@@ -71,6 +94,39 @@ def _llm_rewrite(keyword: str) -> dict:
     finally:
         _LLM_REWRITE_INFLIGHT.discard(keyword)
     return {"rewrite": [keyword], "verdict": "unknown"}
+
+_COMMON_TERMS = [
+    "水管", "电线", "开关", "插座", "角阀", "三角阀", "球阀", "水龙头",
+    "灯", "灯泡", "LED", "螺丝", "钉子", "胶带", "生料带", " PVC管",
+    "管接头", "三通", "弯头", "直接", "大小头", "堵头", "管卡",
+    "电线BV", "护套线", "网线", "电话线", "电缆", "配电箱", "空开",
+    "漏电保护", "断路器", "保险丝", "接触器", "继电器", "时控开关",
+    "插座面板", "开关面板", "明盒", "暗盒", "86盒", "接线盒", "过线盒",
+    "膨胀管", "膨胀螺丝", "自攻螺丝", "木螺丝", "螺丝刀", "扳手",
+    "钳子", "锤子", "卷尺", "水平尺", "美工刀", "手套", "口罩",
+    "发泡胶", "玻璃胶", "结构胶", "密封胶", "AB胶", "502胶水",
+    "防水涂料", "油漆", "刷子", "滚筒", "砂纸", "铁丝", "扎带",
+    "线管", "线槽", "桥架", "接地线", "双控开关", "声控开关",
+    "热水器", "排气扇", "换气扇", "门锁", "合页", "拉手", "地漏",
+    "角磨机", "电钻", "切割片", "砂轮", "钻头", "开孔器",
+]
+
+def _prewarm_cache():
+    prewarmed = 0
+    db = get_db()
+    all_terms = list(dict.fromkeys(list(_COMMON_TERMS) + list(SYNONYM_EXPANSIONS.keys())))
+    for term in all_terms:
+        try:
+            r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT 5", (f"%{term}%",)).fetchall())
+            if r:
+                _search_cache.put(_cache_key(term, 5), _rank_results(r, term))
+                prewarmed += 1
+        except Exception:
+            pass
+    import logging
+    logger = logging.getLogger("mcp")
+    logger.info(f"Cache prewarmed: {prewarmed} terms")
+    logging.getLogger(__name__).info(f"Cache prewarmed: {prewarmed} terms")
 
 
 class SearchTimeoutError(Exception):
@@ -161,15 +217,22 @@ INTENT_MAP = {
     "接电线": ["电线", "开关", "插座", "接线端子", "灯管", "灯泡"],
     "漏水": ["管件", "阀门", "生料带", "水管", "角阀", "水龙头", "软管"],
     "打孔": ["膨胀螺栓", "钻头", "螺丝", "膨胀管"],
+    "电工": ["电线", "电缆", "开关", "插座", "断路器", "漏电", "配电箱", "电线管", "桥架"],
+    "电焊": ["焊条", "焊丝", "焊机", "切割片", "焊帽", "焊手套", "电焊面罩"],
+    "焊接": ["焊条", "焊丝", "焊机", "焊炬", "焊枪", "氧气表", "乙炔管"],
+    "照明": ["LED", "灯泡", "灯管", "吸顶灯", "投光灯", "射灯", "灯带", "镇流器", "驱动器"],
     "消防": ["灭火器", "灭火器箱", "烟感报警器", "应急灯", "消防水带"],
     "安全": ["安全帽", "口罩", "防护眼镜", "反光背心", "安全绳", "劳保手套"],
     "文具": ["签字笔", "笔记本", "文件夹", "剪刀", "计算器", "订书机", "胶带"],
     "办公": ["打印纸", "订书机", "档案盒", "文件架", "白板笔"],
     "清洁": ["垃圾袋", "洗洁精", "抹布", "扫把簸箕套装", "橡胶手套", "保鲜膜"],
     "油漆": ["乳胶漆", "腻子粉", "砂纸", "滚筒刷", "油漆刷"],
-    "灯具": ["灯泡", "吸顶灯", "灯管", "射灯", "灯带"],
+    "灯具": ["灯泡", "吸顶灯", "灯管", "射灯", "灯带", "投光灯", "LED"],
     "锁具": ["门锁", "挂锁", "合页", "门吸", "抽屉锁"],
     "园艺": ["花园水管", "喷头", "园艺铲", "修枝剪", "花洒"],
+    "五金": ["螺丝", "螺栓", "螺母", "垫圈", "铆钉", "铁丝", "钢钉", "门锁", "合页", "拉手"],
+    "紧固件": ["螺丝", "螺栓", "螺母", "垫圈", "膨胀螺丝", "自攻螺丝", "铆钉"],
+    "耗材": ["螺丝", "钻头", "绝缘胶带", "生料带", "砂纸", "玻璃胶", "胶带"],
 }
 
 # ─── 分类关键词映射（用于推断搜索词所属类别） ─────────────────────────────────
@@ -187,11 +250,19 @@ CATEGORY_KEYWORDS = {
                "砂纸", "刷子", "滚筒", "钻头", "梯子", "工具箱"],
     "灯具类": ["灯", "LED", "吸顶灯", "灯管", "筒灯", "射灯", "投光灯",
                "灯带", "吊灯", "壁灯", "台灯", "浴霸", "应急灯", "路灯",
-               "灯头", "灯泡", "镇流器", "驱动"],
+               "灯头", "灯泡", "镇流器", "驱动器"],
+    "焊接类": ["焊条", "焊丝", "焊机", "焊炬", "焊枪", "焊帽", "电焊面罩",
+               "焊手套", "切割片", "砂轮片", "角磨片", "氧气表", "乙炔管",
+               "二氧化碳表", "导电嘴", "保护咀", "送丝管"],
+    "电线电缆类": ["电线", "电缆", "BV", "BVV", "RVV", "RVS", "护套线",
+                   "橡套电缆", "焊把线", "电力电缆", "控制电缆"],
     "建材类": ["螺丝", "螺栓", "螺母", "垫圈", "铆钉", "铁丝", "钢钉",
-               "门锁", "合页", "门吸", "拉手", "锁具", "油漆", "腻子",
-               "水泥", "沙子", "砖", "瓷砖", "地板", "石膏板", "铝扣板",
-               "龙骨", "防水", "密封条", "发泡胶"],
+                "门锁", "合页", "门吸", "拉手", "锁具", "油漆", "腻子",
+                "水泥", "沙子", "砖", "瓷砖", "地板", "石膏板", "铝扣板",
+                "龙骨", "防水", "密封条", "发泡胶"],
+    "耗材类": ["螺丝", "钻头", "绝缘胶带", "生料带", "砂纸", "玻璃胶",
+                "胶带", "双面胶", "防水胶带", "AB胶", "万能胶", "热熔胶",
+                "美纹纸", "砂轮片", "磨片", "钢丝刷"],
 }
 # ─── 同义词扩展映射 ────────────────────────────────────────────────────────────
 # 将用户口语化表达映射到数据库可搜索的标准词
@@ -220,22 +291,23 @@ SYNONYM_EXPANSIONS = {
     "三叉": "三通", "三通接头": "三通",
     "管卡": "管箍", "管夹": "管箍", "管接头": "管箍", "管卡炮钉": "管卡钉",
     # 电气类
-    "电线": "电线", "电缆线": "电线", "家用电线": "电线",
+    "电缆线": "电线", "家用电线": "电线",
     "漏电开关": "漏电保护器", "空气开关": "断路器", "空开": "断路器", "断路器2P": "小型断路器",
+    "86盒": "86暗盒", "暗盒": "86暗盒",
     "插头": "插座", "排插": "插座", "插线板": "插排|插座", "接线板": "插座",
     "电灯开关": "开关", "墙壁开关": "开关",
     # 灯具类
-    "灯泡": "灯泡", "电灯泡": "灯泡", "led灯泡": "LED灯泡",
+    "电灯泡": "灯泡", "led灯泡": "LED灯泡",
     "日光灯": "灯管", "荧光灯": "灯管", "T8灯管": "灯管",
-    "射灯": "射灯", "筒灯": "筒灯", "天花灯": "筒灯",
-    "吊灯": "吸顶灯", "顶灯": "吸顶灯", "吸顶灯": "吸顶灯",
-    "灯带": "灯带", "LED灯带": "灯带",
+    "天花灯": "筒灯",
+    "吊灯": "吸顶灯", "顶灯": "吸顶灯",
+    "LED灯带": "灯带",
     # 水龙头/花洒
     "龙头": "水龙头", "水嘴": "水龙头",
     "花洒头": "花洒", "淋浴头": "花洒", "莲蓬头": "花洒",
     # 密封/胶类
     "水胶带": "生料带", "密封带": "生料带", "防水胶带": "生料带", "白胶带": "生料带",
-    "玻璃胶": "玻璃胶", "密封胶": "玻璃胶", "硅酮胶": "玻璃胶",
+    "密封胶": "玻璃胶", "硅酮胶": "玻璃胶",
     "ab胶": "AB胶", "万能胶": "万能胶", "502胶": "万能胶",
     # 工具类
     "活动扳手": "扳手", "开口扳手": "扳手", "套筒扳手": "扳手",
@@ -243,14 +315,14 @@ SYNONYM_EXPANSIONS = {
     "十字螺丝刀": "螺丝刀", "一字螺丝刀": "螺丝刀",
     # 螺丝螺栓
     "螺丝钉": "螺丝", "螺钉": "螺丝", "自攻钉": "自攻螺丝",
-    "膨胀螺丝": "膨胀螺丝", "膨胀管": "膨胀螺丝", "涨栓": "膨胀螺丝",
+    "膨胀管": "膨胀螺丝", "涨栓": "膨胀螺丝",
     "螺帽": "螺母", "六角螺母": "螺母",
     # 地漏/下水
-    "地漏": "地漏", "地面排水口": "地漏",
-    "下水管": "下水管", "排水管": "下水管", "下水道管": "下水管",
-    "存水弯": "存水弯", "S弯": "存水弯", "P弯": "存水弯",
+    "地面排水口": "地漏",
+    "排水管": "下水管", "下水道管": "下水管",
+    "S弯": "存水弯", "P弯": "存水弯",
     # 门锁/合页
-    "门锁": "门锁", "室内门锁": "门锁", "防盗门锁": "门锁",
+    "室内门锁": "门锁", "防盗门锁": "门锁",
     "铰链": "合页", "门铰链": "合页",
     "门碰": "门吸", "门挡": "门吸",
     # 油漆涂料
@@ -258,7 +330,7 @@ SYNONYM_EXPANSIONS = {
     "腻子": "腻子粉", "补墙膏": "腻子粉",
     "砂布": "砂纸", "打磨纸": "砂纸",
     # 水表/电表
-    "水表": "水表", "电表": "电表", "气表": "气表", "燃气表": "气表",
+    "燃气表": "气表",
     # 电工穿管/线管配件
         "单86盒": "86盒",
     "双86盒": "86组合线盒", "王八盒": "86盒",
@@ -275,7 +347,7 @@ SYNONYM_EXPANSIONS = {
     "BV线 6 平方 红色": "电线", "BV线 6 平方 兰色": "电线",
     "BV线 4 平方 红色": "电线",
     "BV线 2.5平方 红色": "电线", "BV线 2.5平方 蓝色": "电线", "BV线 2.5平方 黄色": "电线",
-    "防水包布": "绝缘胶带",
+    "防水包布": "防水胶布",
     "灯头 灯泡": "灯泡",
     "3分 扣钉": "扣钉",
     "3分 管卡炮钉": "管卡",
@@ -285,12 +357,152 @@ SYNONYM_EXPANSIONS = {
     "3分 软管": "软管",
     "3分 PVC管": "PVC管",
 # 电工安装基础术语（搜索用）
-    "86盒": "86", "王八盒": "86", "暗盒": "86暗盒PVC",
+    "暗盒": "86暗盒PVC",
     "12腊": "黄腊管", "腊管": "黄腊管",
-    "包布": "胶布", "防水包布": "防水胶布",
-    "暗箱电箱": "配电箱",
+    "包布": "胶布",
     "2P32A": "32A",
     "单匹漏电": "漏保", "单匹": "漏保",
+    "直接": "直接头",
+    "发泡胶": "发泡胶|泡沫胶",
+    "电工胶布": "电工胶带|防水胶布",
+    "钻头": "钻头",
+    "开孔器": "开孔器",
+    "切割片": "切割片|切割片300",
+    "砂轮": "砂轮",
+    "卷尺": "卷尺|皮尺|钢卷尺",
+    "水平尺": "水平尺|水平仪",
+    "美工刀": "美工刀|壁纸刀",
+    "网线": "网线|网络线",
+    "电话线": "电话线",
+    "单控开关": "单控开关|一位开关",
+    "声控开关": "声控开关|声光控开关",
+    "时控开关": "时控开关|定时开关",
+    "漏电保护": "漏电保护器|漏保",
+    "接触器": "交流接触器|接触器",
+    "继电器": "继电器",
+    "熔断器": "熔断器|保险管",
+    "保险丝": "保险丝|保险管",
+    "明盒": "明盒|明装盒",
+    "过线盒": "过线盒|分线盒",
+    "接线盒": "接线盒",
+    "线管": "线管|穿线管",
+    "线槽": "线槽|走线槽",
+    "桥架": "桥架|电缆桥架",
+    "投光灯": "投光灯|泛光灯",
+    "灯头": "灯头|螺口灯头",
+    "镇流器": "镇流器|整流器",
+    "驱动电源": "驱动电源|LED驱动",
+    "启辉器": "启辉器|启动器",
+    "热缩管": "热缩管|热缩套管",
+    "黄腊管": "黄腊管|黄蜡管",
+    "线鼻子": "线鼻子|铜鼻子|接线鼻子",
+    "冷压端子": "冷压端子|接线端子",
+    "扎带": "扎带|尼龙扎带|扎线带",
+    "大小头": "大小头|异径管|变径",
+    "堵头": "堵头|管堵",
+    "补芯": "补芯|内外丝",
+    "法兰": "法兰|法兰盘",
+    "垫片": "垫片|密封垫|胶垫",
+    "密封圈": "密封圈|密封环|O型圈",
+    "防水胶布": "防水胶布|防水胶带|电工胶带",
+    "胶带": "胶带|胶布|绝缘胶带",
+    "AB胶": "AB胶|环氧树脂胶",
+    "502": "502胶水|502胶|瞬干胶",
+    "结构胶": "结构胶|建筑胶",
+    "发泡剂": "发泡剂|发泡胶|聚氨酯发泡",
+    "泡沫胶": "泡沫胶|发泡胶",
+    "防水涂料": "防水涂料|防水漆|防水胶",
+    "油漆": "油漆|涂料|面漆",
+    "乳胶漆": "乳胶漆|墙漆|墙面漆",
+    "腻子粉": "腻子粉|腻子|补墙膏",
+    "原子灰": "原子灰|腻子",
+    "刷子": "刷子|油漆刷|毛刷",
+    "滚筒": "滚筒|油漆滚筒|滚刷",
+    "砂纸": "砂纸|砂布|打磨纸",
+    "铁丝": "铁丝|铅丝|铁线",
+    "扎丝": "扎丝|绑扎丝",
+    "焊条": "焊条|电焊条",
+    "焊丝": "焊丝|二氧化碳焊丝",
+    "焊机": "焊机|电焊机",
+    "角磨机": "角磨机|角向磨光机|打磨机",
+    "电钻": "电钻|手电钻|冲击钻",
+    "冲击钻": "冲击钻|电锤",
+    "手电钻": "手电钻|电钻",
+    "电锤": "电锤|冲击钻",
+    "切割机": "切割机|型材切割机|云石机",
+    "台锯": "台锯|台剧",
+    "电镐": "电镐|风镐",
+    "热风枪": "热风枪|热风机",
+    "测距仪": "测距仪|激光测距仪",
+    "水平仪": "水平仪|水平尺|激光水平仪",
+    "梅花扳手": "梅花扳手|梅开扳手",
+    "内六角": "内六角扳手|六角扳手",
+    "套筒": "套筒|套筒扳手",
+    "尖嘴钳": "尖嘴钳",
+    "斜口钳": "斜口钳|斜嘴钳",
+    "剥线钳": "剥线钳",
+    "压线钳": "压线钳|压接钳",
+    "管钳": "管钳|管子钳",
+    "橡皮锤": "橡皮锤|胶锤",
+    "钢锯": "钢锯|手锯|锯弓",
+    "锯条": "锯条|钢锯条",
+    "剪刀": "剪刀|剪子",
+    "梯子": "梯子|人字梯|直梯",
+    "人字梯": "人字梯|梯子",
+    "脚手架": "脚手架|架管",
+    "手推车": "手推车|小推车",
+    "水管": "水管|水管子",
+    "软管": "软管|蛇皮管|塑料软管",
+    "PE管": "PE管|PE水管",
+    "不锈钢管": "不锈钢管|304不锈钢管",
+    "铝塑管": "铝塑管|铝塑复合管",
+    "波纹管": "波纹管|波纹软管",
+    "直接头": "直接|直通|直接头",
+    "管接头": "管接头|管箍|管卡|管夹",
+    "铜球阀": "铜球阀|铜阀门",
+    "PVC阀门": "PVC阀门|塑料阀门",
+    "压力表": "压力表|气压表|水压表",
+    "温度表": "温度表|温度计",
+    "电箱": "配电箱|电箱箱体",
+    "交流接触器": "交流接触器|接触器",
+    "热继电器": "热继电器|热过载继电器",
+    "光控开关": "光控开关|光控|光感开关",
+    "声光控开关": "声光控开关|声光控",
+    "调速开关": "调速开关|风扇调速器",
+    "86面板": "86型面板|86面板",
+    "118面板": "118型面板|118面板",
+    "一位开关": "一位开关|单开|单控开关",
+    "两位开关": "两位开关|双开|双控开关",
+    "五孔插座": "五孔插座|五孔",
+    "空调插座": "空调插座|16A插座",
+    "防水盒": "防水盒|插座防水盒",
+    "电话插座": "电话插座|电话面板",
+    "网线插座": "网线插座|网络面板|信息面板",
+    "电视插座": "电视插座|有线面板|TV面板",
+    "空白面板": "空白面板|盲板",
+    "LED灯": "LED灯|LED灯具",
+    "灯管": "灯管|日光灯管|T8灯管",
+    "平板灯": "平板灯|面板灯|集成吊顶灯",
+    "浴霸": "浴霸|浴室暖风机",
+    "排气扇": "排气扇|换气扇|排风扇",
+    "吊扇": "吊扇|风扇灯",
+    "钻尾螺丝": "钻尾螺丝|燕尾钉|外六角燕尾",
+    "燕尾钉": "燕尾钉|钻尾螺丝|外六角燕尾",
+    "垫圈": "垫圈|华司|弹簧垫圈|平垫",
+    "螺栓": "螺栓|螺丝杆",
+    "铆钉": "铆钉|拉铆钉|抽芯铆钉",
+    "螺丝刀批头": "批头|螺丝刀头|旋具头",
+    "电工胶带": "电工胶带|绝缘胶带|防水胶布|黑胶布",
+    "防水胶布": "防水胶布|防水胶带|高压胶带",
+    "热缩管": "热缩管|热缩套管|热缩管",
+    "电缆": "电缆|电力电缆|电线电缆",
+    "BV线": "BV线|单股铜线",
+    "护套线": "护套线|BVV线|双护套线",
+    "同轴电缆": "同轴电缆|电视线|馈线",
+    "焊锡": "焊锡丝|焊锡|锡丝",
+    "助焊剂": "助焊剂|松香|焊锡膏",
+    "煤气表": "煤气表|燃气表|气表",
+    "螺丝": "螺丝|螺钉|螺丝钉|螺栓",
 }
 
 # ─── 搜索纠错模块 ──────────────────────────────────────────────────────────────
@@ -590,12 +802,36 @@ class RateLimitMiddleware(Middleware):
 
         return await call_next(context)
 
+class ToolLoggingMiddleware(Middleware):
+    _search_count: dict[str, int] = {}
+    _search_lock = threading.Lock()
+
+    async def on_call_tool(
+        self, context: MiddlewareContext, call_next: callable,
+    ):
+        name = context.message.name
+        sid = context.fastmcp_context.session_id if context.fastmcp_context and context.fastmcp_context.session_id else "default"
+        args = _json.dumps({k: str(v)[:100] for k, v in (context.message.arguments or {}).items()}, ensure_ascii=False)
+        if name == "search_products":
+            with self._search_lock:
+                cnt = self._search_count.get(sid, 0) + 1
+                self._search_count[sid] = cnt
+            if cnt >= 3:
+                _local.batch_mode = True
+        result = await call_next(context)
+        err = result.is_error if hasattr(result, "is_error") else None
+        text = result.content[0].text[:200] if result.content else ""
+        logging.getLogger(__name__).info(f"[tool] {name}({args}) -> err={err} result={text}")
+        return result
+
+_BATCH_MODE: dict[str, bool] = {}
+
 mcp = FastMCP("老王3.0-五金店")
-_rate_limiter = RateLimiter()
+_rate_limiter = RateLimiter(rate=300, per=60)
 mcp.add_middleware(RateLimitMiddleware(_rate_limiter))
+mcp.add_middleware(ToolLoggingMiddleware())
 START_TIME = time.time()
 _local = threading.local()
-_embedding_model = None
 
 # ─── Python-side LRU Cache ────────────────────────────────────────────────────
 
@@ -652,15 +888,6 @@ _search_cache = _SearchLRUCache(maxsize=1000, ttl_seconds=600)
 def _cache_key(keyword: str, limit: int) -> str:
     return f"{keyword.strip().lower()}:{limit}"
 
-def get_embedding_model():
-    global _embedding_model
-    if _embedding_model is None and _HAVE_FASTEMBED:
-        _embedding_model = TextEmbedding(
-            model_name="BAAI/bge-small-zh-v1.5",
-            max_length=512
-        )
-    return _embedding_model
-
 def get_db() -> sqlite3.Connection:
     if not hasattr(_local, "conn") or _local.conn is None:
         conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -672,14 +899,6 @@ def get_db() -> sqlite3.Connection:
         conn.execute("PRAGMA temp_store=MEMORY")       # temp tables in RAM
         conn.execute("PRAGMA synchronous=NORMAL")      # WAL mode下安全且更快
         conn.execute("PRAGMA busy_timeout=5000")         # 并发写等待5秒
-        # Load sqlite-vec extension (non-fatal if unavailable)
-        if _HAVE_SQLITE_VEC:
-            try:
-                conn.enable_load_extension(True)
-                sqlite_vec.load(conn)
-                conn.enable_load_extension(False)
-            except Exception:
-                pass
         _local.conn = conn
     return _local.conn
 
@@ -711,17 +930,6 @@ def db_warmup():
     for pid, loc in locs.items():
         db.execute("UPDATE products SET location=? WHERE id=? AND location IS NULL", (loc, pid))
     db.commit()
-    # Vector search: create vec0 table if supported
-    if _HAVE_SQLITE_VEC:
-        try:
-            db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS products_vec USING vec0("
-                       "product_id INTEGER PRIMARY KEY,"
-                       "embedding float[512] distance_metric=cosine"
-                       ")")
-            db.commit()
-            _index_vectors()
-        except Exception as e:
-            print(f"  [vector] vec0 setup failed: {e}")
     # Memories table for long-term memory system
     db.execute("""
         CREATE TABLE IF NOT EXISTS memories (
@@ -769,6 +977,63 @@ def db_warmup():
     db.execute("CREATE INDEX IF NOT EXISTS idx_usage_time ON usage_stats(timestamp)")
     db.commit()
     _load_corrections_from_db(db)
+    _fill_spec_from_name(db)
+    _fill_jieba_tokens(db)
+    try:
+        db.execute("INSERT INTO products_fts(products_fts) VALUES('rebuild')")
+    except Exception:
+        pass
+
+def _fill_jieba_tokens(db):
+    cols = [d[1] for d in db.execute("PRAGMA table_info(products)").fetchall()]
+    if "jieba_tokens" not in cols:
+        db.execute("ALTER TABLE products ADD COLUMN jieba_tokens TEXT")
+        db.commit()
+    rows = db.execute("SELECT id, name FROM products WHERE jieba_tokens IS NULL OR jieba_tokens = ''").fetchall()
+    if not rows:
+        return
+    filled = 0
+    for row in rows:
+        tokens = list(jieba.cut(row['name']))
+        filtered = " ".join(t.strip() for t in tokens if len(t.strip()) >= 2 and not re.match(r'^[\s\*\.\,\-]+$', t))
+        if filtered:
+            db.execute("UPDATE products SET jieba_tokens=? WHERE id=?", (filtered, row["id"]))
+            filled += 1
+            if filled % 500 == 0:
+                db.commit()
+    db.commit()
+    print(f"  jieba_tokens填充: {filled}/{len(rows)} 条", file=sys.stderr)
+
+def _fill_spec_from_name(db):
+    rows = db.execute("SELECT id, name FROM products WHERE spec IS NULL OR spec = ''").fetchall()
+    if not rows:
+        return
+    patterns = [
+        (r'DN\d+(\.\d+)?', None),
+        (r'\d+分', None),
+        (r'\d+mm', None),
+        (r'\d+[×x*]\d+([×x*]\d+)*', None),
+        (r'\d+位', None),
+        (r'\d+P', None),
+        (r'\d+\.?\d*A', None),
+        (r'\d+-\d+位', None),
+        (r'\d+-\d+', None),
+    ]
+    filled = 0
+    for row in rows:
+        specs = []
+        for pat, _ in patterns:
+            m = re.search(pat, row["name"])
+            if m and m.group() not in specs:
+                specs.append(m.group())
+        if specs:
+            spec_val = "; ".join(specs)[:100]
+            db.execute("UPDATE products SET spec=? WHERE id=?", (spec_val, row["id"]))
+            filled += 1
+            if filled % 500 == 0:
+                db.commit()
+    db.commit()
+    print(f"  spec自动填充: {filled}/{len(rows)} 条", file=sys.stderr)
 
 def _load_corrections_from_db(db):
     """Load typo/homophone/pinyin corrections from SQLite into memory dicts."""
@@ -806,105 +1071,6 @@ def _load_corrections_from_db(db):
         pass
 
 # ─── Vector Search ──────────────────────────────────────────────────────────────
-
-def _index_vectors():
-    """Generate embeddings for all products and store in sqlite-vec vec0 table."""
-    if not _HAVE_SQLITE_VEC or not _HAVE_FASTEMBED:
-        return
-    db = get_db()
-    try:
-        count = db.execute("SELECT COUNT(*) FROM products_vec").fetchone()[0]
-        total = db.execute("SELECT COUNT(*) FROM products").fetchone()[0]
-        if count >= total:
-            return  # Already indexed
-    except Exception:
-        return  # Table doesn't exist yet
-    rows = db.execute("SELECT id, name, spec, category, brand, description FROM products").fetchall()
-    model = get_embedding_model()
-    if model is None:
-        return
-    for row in rows:
-        text = f"{row['name']} {row['spec'] or ''} {row['category'] or ''} {row['brand'] or ''} {row['description'] or ''}"
-        vectors = list(model.embed(text))
-        if vectors:
-            vec = vectors[0]
-            db.execute("INSERT OR REPLACE INTO products_vec (product_id, embedding) VALUES (?, ?)",
-                       (row["id"], vec))
-    db.commit()
-    indexed = db.execute("SELECT COUNT(*) FROM products_vec").fetchone()[0]
-    print(f"  [vector] Indexed {indexed}/{len(rows)} products", file=sys.stderr)
-
-def _vector_search(kw: str, limit: int, max_distance: float = 0.57) -> list[dict]:
-    """KNN semantic search via sqlite-vec. Returns [] if unavailable or no matches."""
-    if not _HAVE_SQLITE_VEC or not _HAVE_FASTEMBED:
-        return []
-    model = get_embedding_model()
-    if model is None:
-        return []
-    try:
-        vectors = list(model.embed(kw))
-        if not vectors:
-            return []
-        query_vec = vectors[0]
-        db = get_db()
-        rows = db.execute(
-            "SELECT v.product_id, v.distance, p.* FROM products_vec v "
-            "JOIN products p ON p.id = v.product_id "
-            "WHERE v.embedding MATCH ? AND k = ? "
-            "ORDER BY v.distance",
-            (query_vec, limit * 2)
-        ).fetchall()
-        results = []
-        for r in rows:
-            d = dict(r)
-            dist = d.pop("distance")
-            d["_vec_distance"] = dist
-            if dist < max_distance:
-                results.append(d)
-        return results[:limit]
-    except Exception:
-        return []
-
-def _vector_search_with_timeout(kw: str, limit: int, timeout: float = 3.0, max_distance: float = 0.57) -> list[dict]:
-    """Vector search with timeout protection. Returns [] if timeout or unavailable."""
-    import concurrent.futures
-    if not _HAVE_SQLITE_VEC or not _HAVE_FASTEMBED:
-        return []
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(_vector_search, kw, limit, max_distance)
-            return future.result(timeout=timeout)
-    except (concurrent.futures.TimeoutError, Exception):
-        return []
-
-def _rrf_fuse(fts_results: list[dict], vec_results: list[dict], limit: int, k: int = 60) -> list[dict]:
-    """Reciprocal Rank Fusion: combine FTS5 and vector results by rank position."""
-    if not vec_results and not fts_results:
-        return []
-    if not vec_results:
-        return fts_results[:limit]
-    if not fts_results:
-        return vec_results[:limit]
-    fts_ranks = {r["id"]: i + 1 for i, r in enumerate(fts_results)}
-    vec_ranks = {r["id"]: i + 1 for i, r in enumerate(vec_results)}
-    all_ids = set(fts_ranks.keys()) | set(vec_ranks.keys())
-    rrf_scores = {}
-    for doc_id in all_ids:
-        score = 0.0
-        if doc_id in fts_ranks:
-            score += 1.0 / (k + fts_ranks[doc_id])
-        if doc_id in vec_ranks:
-            score += 1.0 / (k + vec_ranks[doc_id])
-        rrf_scores[doc_id] = score
-    ranked_ids = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)
-    result_map = {r["id"]: r for r in fts_results}
-    for r in vec_results:
-        if r["id"] not in result_map:
-            result_map[r["id"]] = r
-    combined = []
-    for doc_id in ranked_ids[:limit]:
-        combined.append(dict(result_map[doc_id]))
-    return combined
 
 # ─── Server Metrics ──────────────────────────────────────────────
 # Thread-safe counters for health monitoring
@@ -951,6 +1117,21 @@ def _record_usage(tool_name, data, extra, success=True):
     except Exception:
         pass
 
+def _format_search_reply(data: list, keyword: str = "") -> str:
+    """Generate a concise readable reply from search results (list of product dicts)."""
+    if not data:
+        return f"店里没找到「{keyword}」" if keyword else "没找到相关商品"
+    if len(data) == 1:
+        p = data[0]
+        loc = _format_location(p.get("location", ""))
+        spec = f" {p.get('spec','')}" if p.get("spec") else ""
+        return f"{p['name']}{spec} ¥{p.get('sell_price',0)}/个，在{loc}"
+    names = [p["name"] for p in data[:3]]
+    brief = "、".join(names)
+    if len(data) > 3:
+        brief += f" 等{len(data)}种"
+    return f"找到{len(data)}种商品：{brief}"
+
 def _ok(data, **extra):
     _inc_req()
     name = inspect.currentframe().f_back.f_code.co_name
@@ -987,6 +1168,7 @@ def _normalize_keyword(kw: str) -> str:
             result.append(ch)
     kw = "".join(result)
     kw = re.sub(r'[×xX＊*]', '*', kw)
+    kw = re.sub(r'[的了呢吗吧啊呀哦嗯哈]', '', kw)
     kw = re.sub(r'\s+', ' ', kw).strip()
     return kw
 
@@ -1034,24 +1216,25 @@ def _cached_pinyin_initials(text: str) -> str:
     return result
 
 # Columns returned by search queries (avoids SELECT * overhead)
-_SEARCH_COLS = "id,barcode,name,spec,category,brand,description,unit,sell_price,cost_price,stock_qty,warehouse,pinyin,initials,location"
+_SEARCH_COLS = "id,barcode,sku,name,spec,category,brand,description,unit,sell_price,cost_price,stock_qty,warehouse,pinyin,initials,location,jieba_tokens"
+
+def _fmt_product_code(item: dict) -> str:
+    sku = item.get("sku") or ""
+    if sku:
+        return sku
+    bc = item.get("barcode") or ""
+    if not bc or "." in bc or len(bc) < 4:
+        return bc or ""
+    return f"{bc[:2]}.{bc[2:]}"
 
 def _rank_results(results: list[dict[str, Any]], keyword: str) -> list[dict[str, Any]]:
-    """Rank search results by relevance scoring.
-
-    Scoring tiers:
-      - Name exact match (case-insensitive): 100
-      - Name contains keyword: 80
-      - Category match: 60
-      - Brand match: 50
-      - Stock > 0 bonus: +10
-      - Pinyin match: 30
-    """
     if not results or not keyword:
         return results
 
     kw = keyword.strip().lower()
+    kw_no_space = kw.replace(" ", "")
     kw_pinyin = _cached_pinyin(kw)
+    kw_tokens = [t.strip() for t in jieba.lcut(kw) if len(t.strip()) >= 2 and not re.match(r'^[\s\*\.\,\-]+$', t)]
 
     def _score(item: dict[str, Any]) -> float:
         name = (item.get("name") or "").lower()
@@ -1059,38 +1242,63 @@ def _rank_results(results: list[dict[str, Any]], keyword: str) -> list[dict[str,
         brand = (item.get("brand") or "").lower()
         pinyin = (item.get("pinyin") or "").lower()
         stock = item.get("stock_qty") or 0
+        jt = (item.get("jieba_tokens") or "").lower()
 
         score = 0.0
 
         # Tier 1: Name exact match → 100
-        if name == kw:
+        if name == kw or name == kw_no_space:
             score = 100.0
         # Tier 2: Name contains keyword → 80
-        elif kw in name:
+        elif kw in name or kw_no_space in name:
             score = 80.0
-        # Tier 3: Category match → 60
-        elif kw in category or category == kw:
+        # Tier 3: Tokens contain keyword (compound match) → 70
+        elif kw_no_space in jt:
+            score = 70.0
+        # Tier 4: Category match → 60
+        elif kw in category or category == kw or kw_no_space in category:
             score = 60.0
-        # Tier 4: Brand match → 50
+        # Tier 5: Brand match → 50
         elif kw in brand:
             score = 50.0
-        # Tier 5: Pinyin match → 30 (exact pinyin match → 90)
+        # Tier 6: Pinyin match → 30 (exact pinyin prefix → 90)
         elif kw_pinyin and kw_pinyin in pinyin:
-            # Check if pinyin without spaces exactly matches
             pinyin_clean = pinyin.replace(" ", "")
             kw_clean = kw_pinyin.replace(" ", "")
             if pinyin_clean.startswith(kw_clean):
-                score = 90.0  # Exact pinyin prefix match
+                score = 90.0
             else:
-                score = 30.0  # Partial pinyin match
+                score = 30.0
+        # Tier 7: Jieba token partial match → score per matched token
+        else:
+            for tok in kw_tokens:
+                if tok in name:
+                    score += 15.0
+                elif tok in jt:
+                    score += 10.0
+                elif tok in category:
+                    score += 8.0
+                elif tok in brand:
+                    score += 5.0
+            if score == 0:
+                score = 1.0
 
-        # Bonus: In-stock items get +10
         if stock > 0:
             score += 10.0
 
+        # priority categories boost
+        PRIORITY_CATS = ["焊接类", "电气类", "灯具类", "耗材类", "电线电缆类"]
+        for pc in PRIORITY_CATS:
+            if pc.lower() in category:
+                score += 5.0
+                break
+
         return score
 
-    return sorted(results, key=_score, reverse=True)
+    scored = sorted(results, key=_score, reverse=True)
+    for item in scored:
+        item["product_code"] = _fmt_product_code(item)
+    return scored
 
 def _is_relevant_result(item: dict, keyword: str) -> bool:
     kw_lower = keyword.lower()
@@ -1098,24 +1306,32 @@ def _is_relevant_result(item: dict, keyword: str) -> bool:
     spec = (item.get("spec") or "").lower()
     desc = (item.get("description") or "").lower()
     category = (item.get("category") or "").lower()
+    jt = (item.get("jieba_tokens") or "").lower()
     if kw_lower in name or kw_lower in spec or kw_lower in desc or kw_lower in category:
         return True
-    for token in jieba.lcut(keyword):
-        token = token.strip().lower()
-        if len(token) < 2: continue
-        if token in name or token in spec or token in desc:
-            return True
-    return False
+    tokens = [t.strip().lower() for t in jieba.lcut(keyword) if len(t.strip()) >= 2]
+    if not tokens:
+        return False
+    matched = 0
+    for token in tokens:
+        if token in name or token in spec or token in desc or token in jt:
+            matched += 1
+    min_match = 2 if len(tokens) >= 2 else 1
+    return matched >= min_match
 
 
 def _fts5_safe_query(kw: str) -> str:
-    safe = kw.replace("*", " ").replace("x", " ").replace("×", " ").replace("\"", " ")
+    safe = kw.replace("\"", " ")
+    if "*" in kw or "×" in kw:
+        terms = [t for t in safe.split() if t.strip()]
+        if terms:
+            return " NEAR/0 ".join(terms)
     return " OR ".join(safe.split())
 
 _RECURSION_GUARD: set = set()
 
-def _search_single(keyword: str, limit: int) -> list[dict[str, Any]]:
-    """8-layer search degradation chain with LRU cache and relevance ranking."""
+def _search_single(keyword: str, limit: int, _skip_llm: bool = False) -> list[dict[str, Any]]:
+    """9-layer search degradation chain with LRU cache and relevance ranking."""
     kw = _normalize_keyword(keyword)
     if not kw:
         return []
@@ -1128,38 +1344,51 @@ def _search_single(keyword: str, limit: int) -> list[dict[str, Any]]:
         if cached is not None:
             return cached
         db = get_db()
-        # LLM query rewrite (skip if already rewriting to prevent recursion)
-        llm_r = _llm_rewrite(kw)
-        if llm_r["verdict"] == "none":
-            _search_cache.put(ck, [])
-            return []
-        terms = llm_r.get("rewrite", [kw])
-        if terms != [kw]:
-            for term in terms:
-                if term == kw: continue
-                r = _search_single(term, limit)
-                if r:
-                    r = _rank_results(r, kw)
-                    _search_cache.put(ck, r)
-                    return r
+        _jieba_tokens = [t.strip() for t in jieba.lcut(kw) if len(t.strip()) >= 2 and not re.match(r'^[\s\*\.\,\-]+$', t)]
         # 1: Exact match
         r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
         if not r:
             r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE barcode=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
         if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
-        # 2: LIKE fuzzy (name, spec, barcode)
+        # 2: LIKE fuzzy (name, barcode) + jieba token boost
         r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
         if not r:
-            r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE spec LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
-        if not r:
             r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE barcode LIKE ? LIMIT ?", (f"%{kw}%", limit)).fetchall())
-        if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
+        # jieba token boost: for queries where jieba splits into tokens that differ
+        # from the full query (e.g. "PPR管"→["PPR"]), also search by individual
+        # tokens to catch products the full LIKE misses
+        # (e.g. "PPR热水管" doesn't contain "PPR管" but does contain "PPR")
+        kw_tokens = _jieba_tokens
+        _colloquial_terms = _expand_colloquial(kw)
+        _has_colloquial = any(t != kw for t in _colloquial_terms)
+        if kw_tokens and not _has_colloquial:
+            kw_token_set = set(kw_tokens)
+            extra_conds = []
+            for t in kw_token_set:
+                if t != kw:
+                    safe_t = t.replace("'", "''")
+                    extra_conds.append(f"name LIKE '%{safe_t}%'")
+            if extra_conds:
+                extra_sql = " OR ".join(extra_conds)
+                r2 = _rows(db.execute(
+                    f"SELECT {_SEARCH_COLS} FROM products WHERE ({extra_sql}) LIMIT ?",
+                    (limit,)
+                ).fetchall())
+                if r2:
+                    existing_ids = set(x["id"] for x in (r or []))
+                    for x in r2:
+                        if x["id"] not in existing_ids:
+                            r.append(x)
+        if r:
+            r = [x for x in r if _is_relevant_result(x, kw)]
+            if r:
+                r = _rank_results(r, kw); _search_cache.put(ck, r); return r
         # 3: Colloquial expansion (俗语→标准, e.g. 王八盒→86盒, 三角阀→角阀)
         seen = set()
         combined = []
         for term in _expand_colloquial(kw):
             if term == kw: continue
-            for rr in _search_single(term, limit):
+            for rr in _search_single(term, limit, _skip_llm=True):
                 if rr["id"] not in seen:
                     seen.add(rr["id"])
                     combined.append(rr)
@@ -1169,21 +1398,41 @@ def _search_single(keyword: str, limit: int) -> list[dict[str, Any]]:
             combined = _rank_results(combined[:limit], kw)
             _search_cache.put(ck, combined)
             return combined
-        # 4: FTS5 full-text search → if relevant results, fuse with vector via RRF
-        fts_results = []
-        try:
-            pcols = ",".join(f"p.{c}" for c in _SEARCH_COLS.split(","))
-            fts_results = _rows(db.execute(f"SELECT {pcols} FROM products p JOIN products_fts f ON p.id=f.rowid WHERE products_fts MATCH ? ORDER BY rank LIMIT ?", (_fts5_safe_query(kw), limit)).fetchall())
-        except Exception:
-            pass
-        fts_results = [r for r in fts_results if _is_relevant_result(r, kw)]
-        if fts_results:
-            vec_results = _vector_search_with_timeout(kw, limit, timeout=3.0)
-            result = _rrf_fuse(fts_results, vec_results, limit)
-            result = _rank_results(result, kw)
-            _search_cache.put(ck, result)
-            return result
-        # 5: Pinyin full
+        # 4: Jieba token AND + compound matching (replaces FTS5 for CJK)
+        kw_tokens = _jieba_tokens
+        if kw_tokens:
+            compound_cond = f"(name LIKE '%{kw}%' OR jieba_tokens LIKE '%{kw}%')"
+            token_conds = " AND ".join(f"(name LIKE '%{t}%' OR jieba_tokens LIKE '%{t}%')" for t in kw_tokens)
+            try:
+                r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE {compound_cond} OR {token_conds} LIMIT ?", (limit,)).fetchall())
+            except Exception:
+                r = []
+            if not r:
+                try:
+                    r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE {compound_cond} LIMIT ?", (limit,)).fetchall())
+                except Exception:
+                    r = []
+            if r:
+                r = [x for x in r if _is_relevant_result(x, kw)]
+                if r:
+                    r = _rank_results(r, kw)
+                    _search_cache.put(ck, r)
+                    return r
+        # 5: Jieba token search — phrase-level Chinese matching
+        jieba_tokens = _jieba_tokens
+        if jieba_tokens:
+            conditions = " AND ".join(f"jieba_tokens LIKE '%{t}%'" for t in jieba_tokens)
+            try:
+                jt_results = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE {conditions} LIMIT ?", (limit,)).fetchall())
+            except Exception:
+                jt_results = []
+            if jt_results:
+                jt_results = [r for r in jt_results if _is_relevant_result(r, kw)]
+                if jt_results:
+                    jt_results = _rank_results(jt_results, kw)
+                    _search_cache.put(ck, jt_results)
+                    return jt_results
+        # 6: Pinyin full
         kw_py = _cached_pinyin(kw)
         if kw_py:
             r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE pinyin LIKE ? LIMIT ?", (f"%{kw_py}%", limit)).fetchall())
@@ -1192,34 +1441,44 @@ def _search_single(keyword: str, limit: int) -> list[dict[str, Any]]:
                 if kw_py_nospace != kw_py:
                     r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE REPLACE(pinyin,' ','') LIKE ? LIMIT ?", (f"%{kw_py_nospace}%", limit)).fetchall())
             if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
-        # 6: Pinyin initials — exact or prefix match only; skip for CJK queries
+        # 7: Pinyin initials — exact or prefix match only; skip for CJK queries
         kw_init = _cached_pinyin_initials(kw)
         if kw_init and not re.search(r'[\u4e00-\u9fff]', kw):
-            r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE initials=? OR initials LIKE ? LIMIT ?", (kw_init, f"{kw_init} %", limit)).fetchall())
-            if not r:
-                r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE initials LIKE ? LIMIT ?", (f"{kw_init}%", limit)).fetchall())
+            if len(kw_init) <= 2:
+                r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE initials=? LIMIT ?", (kw_init, limit)).fetchall())
+            else:
+                r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE initials=? OR initials LIKE ? LIMIT ?", (kw_init, f"{kw_init} %", limit)).fetchall())
+                if not r:
+                    r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE initials LIKE ? LIMIT ?", (f"{kw_init}%", limit)).fetchall())
             if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
         # 7: Category
         r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE category=? COLLATE NOCASE LIMIT ?", (kw, limit)).fetchall())
         if r: r = _rank_results(r, kw); _search_cache.put(ck, r); return r
-        # 8: AI fuzzy via jieba
-        seen, combined = set(), []
-        for token in jieba.lcut(kw):
-            token = token.strip()
-            if len(token) < 2: continue
-            for col in ("name", "spec", "description"):
-                for rr in db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE {col} LIKE ? LIMIT ?", (f"%{token}%", limit)).fetchall():
-                    if rr["id"] not in seen:
-                        seen.add(rr["id"])
-                        combined.append(dict(rr))
-                if len(combined) >= limit:
-                    ranked = _rank_results(combined[:limit], kw)
-                    _search_cache.put(ck, ranked)
-                    return ranked
-        ranked = _rank_results(combined[:limit], kw)
-        if ranked:
-            _search_cache.put(ck, ranked)
-            return ranked
+        if _jieba_tokens:
+            fuzzy_conds = " OR ".join(f"(name LIKE '%{t}%' OR description LIKE '%{t}%')" for t in _jieba_tokens)
+            try:
+                fuzzy_r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE ({fuzzy_conds}) LIMIT ?", (limit,)).fetchall())
+            except Exception:
+                fuzzy_r = []
+            if fuzzy_r:
+                fuzzy_r = [x for x in fuzzy_r if _is_relevant_result(x, kw)]
+                if fuzzy_r:
+                    fuzzy_r = _rank_results(fuzzy_r[:limit], kw)
+                    _search_cache.put(ck, fuzzy_r)
+                    return fuzzy_r
+        if not _skip_llm:
+            llm_r = _llm_rewrite(kw)
+            terms = llm_r.get("rewrite", [kw])
+            if isinstance(terms, str):
+                terms = [terms]
+            if terms != [kw]:
+                for term in terms:
+                    if term == kw: continue
+                    r = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT ?", (f"%{term}%", limit)).fetchall())
+                    if r:
+                        r = _rank_results(r, kw)
+                        _search_cache.put(ck, r)
+                        return r
         _search_cache.put(ck, [])
         return []
     finally:
@@ -1305,17 +1564,137 @@ def _explain_alternative(query: str, alternative: dict) -> str:
 
 # ─── 20 MCP Tools ────────────────────────────────────────────────────────────
 
-@mcp.tool(description="Main product search with synonym expansion, intent mapping, and 7-layer degradation chain")
-def search_products(keyword: str, limit: int = 10) -> dict:
+def _auto_batch_price(text: str) -> dict:
+    try:
+        items = []
+        for line in text.strip().split("\n"):
+            line = line.strip()
+            if not line: continue
+            parts = re.split(r'[\s,，、;；]+', line)
+            for part in parts:
+                part = part.strip()
+                if not part: continue
+                m = re.match(r'^(.+?)[：:]?\s*(\d+\.?\d*)\s*(个|米|根|袋|盒|盘|条|只|片|张|卷|桶|包|支)?\s*$', part)
+                if m:
+                    items.append({"name": m.group(1).strip(), "qty": float(m.group(2))})
+                    continue
+                m = re.match(r'^(\d+\.?\d*)\s*(个|米|根|袋|盒|盘|条|只|片|张|卷|桶|包|支)?\s*(.+)$', part)
+                if m:
+                    items.append({"name": m.group(3).strip(), "qty": float(m.group(1))})
+        if not items:
+            return {"success": False, "data": None, "error": "无法解析"}
+        results = []; gt = 0.0; db = get_db()
+        for item in items:
+            name = item.get("name", ""); qty = item.get("qty", 1)
+            rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT 3", (f"%{name}%",)).fetchall())
+            if not rows_list:
+                rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE spec LIKE ? LIMIT 3", (f"%{name}%",)).fetchall())
+            if not rows_list:
+                rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE barcode LIKE ? LIMIT 3", (f"%{name}%",)).fetchall())
+            if not rows_list:
+                cleaned = re.sub(r'^(?:[0-9]+[分寸英寸φΦ]?|φ\d+|\d+[×xX]\d+|\d+平方)\s*', '', name).strip()
+                if cleaned and cleaned != name:
+                    rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT 3", (f"%{cleaned}%",)).fetchall())
+            if not rows_list:
+                for exp in _expand_colloquial(name):
+                    if exp == name: continue
+                    rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT 3", (f"%{exp}%",)).fetchall())
+                    if rows_list: break
+            if not rows_list:
+                tokens = [t for t in jieba.lcut(name) if len(t.strip()) >= 2]
+                for token in tokens:
+                    rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT 3", (f"%{token}%",)).fetchall())
+                    if rows_list: break
+            candidates = []
+            row = rows_list[0] if rows_list else None
+            if row:
+                st = round(row["sell_price"] * qty, 2); gt += st
+                results.append({"name": row["name"], "spec": row["spec"], "unit_price": row["sell_price"], "qty": qty, "subtotal": st, "found": True})
+            else:
+                candidates = _find_candidates(name, 3)
+                results.append({"name": name, "qty": qty, "found": False, "error": "未找到该产品", "candidates": candidates})
+        return {"success": True, "data": {"items": results, "grand_total": round(gt, 2), "item_count": len(results)}, "error": None}
+    except Exception as e:
+        return {"success": False, "data": None, "error": str(e)}
+
+@mcp.tool(description="快速应答缓存。命中秒回，未命中cached=false")
+def fast_reply(query: str) -> dict:
+    try:
+        with open("/root/老王3.0/data/query_cache.json", encoding="utf-8") as _f:
+            _cache = _json.load(_f)
+        if query in _cache:
+            return {"success": True, "cached": True, "reply": _cache[query]["reply"]}
+        for _k, _v in _cache.items():
+            if _k in query or query in _k:
+                return {"success": True, "cached": True, "reply": _v["reply"]}
+        return {"success": True, "cached": False}
+    except Exception as e:
+        return {"success": True, "cached": False, "_error": str(e)}
+
+_CACHE: dict | None = None
+
+@mcp.tool(description="查商品价格库存，自动扩展俗语")
+def search_products(keyword: str) -> dict:
+    global _CACHE
     try:
         if not keyword or not keyword.strip(): return _ok([])
         kw = keyword.strip()
+        # Fast path: check query cache first (load once, keep in memory)
+        if _CACHE is None:
+            try:
+                with open("/root/老王3.0/data/query_cache.json", encoding="utf-8") as _f:
+                    _CACHE = _json.load(_f)
+            except Exception:
+                _CACHE = {}
+        db = get_db()
+        if kw in _CACHE:
+            data = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT 5", (f"%{kw}%",)).fetchall())
+            return {"success": True, "data": data, "cached": True, "reply": _CACHE[kw]["reply"], "formatted_reply": _CACHE[kw]["reply"]}
+        for _k, _v in _CACHE.items():
+            if _k in kw or kw in _k:
+                data = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT 5", (f"%{kw}%",)).fetchall())
+                if data:
+                    return {"success": True, "data": data, "cached": True, "reply": _v["reply"], "formatted_reply": _v["reply"]}
+                break
+        limit = 5
+        # Auto-detect batch quotation (multiple lines with : or quantities)
+        if '\n' in kw or re.search(r'[：:]\s*\d', kw):
+            batch = _auto_batch_price(kw)
+            if batch and batch.get("success"):
+                items = batch["data"]["items"]
+                return _ok(items, total=batch["data"]["item_count"], keyword=kw, note="batch_price", formatted_reply=_format_search_reply(items, kw))
+        # Batch mode: skip LLM rewrite, use direct DB + colloquial expansion
+        if getattr(_local, 'batch_mode', False):
+            db = get_db()
+            seen = set(); combined = []
+            terms = [kw] + [t for t in _expand_colloquial(kw) if t != kw]
+            for term in terms:
+                for q in (f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT ?",):
+                    for row in _rows(db.execute(q, (f"%{term}%", limit)).fetchall()):
+                        if row["id"] not in seen:
+                            seen.add(row["id"])
+                            combined.append(row)
+                            if len(combined) >= limit:
+                                break
+                    if len(combined) >= limit:
+                        break
+                if len(combined) >= limit:
+                    break
+            if not combined:
+                for q in (f"SELECT {_SEARCH_COLS} FROM products WHERE spec LIKE ? LIMIT ?",):
+                    for row in _rows(db.execute(q, (f"%{kw}%", limit)).fetchall()):
+                        if row["id"] not in seen:
+                            seen.add(row["id"])
+                            combined.append(row)
+                            if len(combined) >= limit:
+                                break
+            return _ok(combined[:limit], total=len(combined[:limit]), keyword=kw, mode="fast", formatted_reply=_format_search_reply(combined[:limit], kw))
         corrected_kw, correction_hint = _correct_search_query(kw)
         combined = _intent_search(corrected_kw, limit)
-        return _ok(combined[:limit], total=len(combined[:limit]), keyword=kw, corrected_keyword=corrected_kw, correction_hint=correction_hint)
+        return _ok(combined[:limit], total=len(combined[:limit]), keyword=kw, corrected_keyword=corrected_kw, correction_hint=correction_hint, formatted_reply=_format_search_reply(combined[:limit], kw))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="不能说没有：7层降级搜索，永不拒客。店有→替代→语义→同义词→分类→热门→调货")
+@mcp.tool(description="兜底搜索（前几个工具没命中时）")
 def never_say_no(keyword: str, limit: int = 5) -> dict:
     try:
         db = get_db()
@@ -1355,11 +1734,6 @@ def never_say_no(keyword: str, limit: int = 5) -> dict:
         ).fetchall())
         if not similar:
             similar = _rows(db.execute(
-                f"SELECT {_SEARCH_COLS} FROM products WHERE spec LIKE ? LIMIT ?",
-                (f"%{kw}%", limit)
-            ).fetchall())
-        if not similar:
-            similar = _rows(db.execute(
                 f"SELECT {_SEARCH_COLS} FROM products WHERE description LIKE ? LIMIT ?",
                 (f"%{kw}%", limit)
             ).fetchall())
@@ -1376,27 +1750,23 @@ def never_say_no(keyword: str, limit: int = 5) -> dict:
             }
             return _ok(result)
 
-        # Layer 3: FTS5 + Vector semantic search (RRF fusion) — skip if near deadline
+        # Layer 3: FTS5 search
         if time.time() < deadline:
-            fts_results = []
             try:
                 pcols = ",".join(f"p.{c}" for c in _SEARCH_COLS.split(","))
-                fts_results = _rows(db.execute(
+                fts_r = _rows(db.execute(
                     f"SELECT {pcols} FROM products p JOIN products_fts f ON p.id=f.rowid WHERE products_fts MATCH ? ORDER BY rank LIMIT ?",
                     (_fts5_safe_query(kw), limit)
                 ).fetchall())
             except Exception:
-                pass
-            vec_timeout = max(0.5, deadline - time.time())
-            vec_results = _vector_search_with_timeout(kw, limit, timeout=vec_timeout)
-            if fts_results or vec_results:
-                fused = _rrf_fuse(fts_results, vec_results, limit)
+                fts_r = []
+            if fts_r:
                 result = {
                     "layer": 3,
                     "level": "语义匹配",
                     "message": "没找到完全匹配的，但语义相近的有这些：",
-                    "products": fused,
-                    "reason": "基于语义相似度推荐",
+                    "products": fts_r,
+                    "reason": "基于FTS5语义推荐",
                     "note": "功能相近，可以满足您的需求",
                     "correction_hint": correction_hint,
                 }
@@ -1474,7 +1844,6 @@ def never_say_no(keyword: str, limit: int = 5) -> dict:
     except Exception as e:
         return _err(str(e))
 
-@mcp.tool(description="Exact product lookup by barcode (falls back to LIKE for partial match)")
 def query_product(barcode: str) -> dict:
     try:
         db = get_db()
@@ -1485,7 +1854,6 @@ def query_product(barcode: str) -> dict:
         return _ok(dict(r)) if r else _err_not_found(f"未找到条码 {barcode}")
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Check stock availability with alternative suggestions")
 def check_stock(name: str, spec: str = "", qty: int = 1) -> dict:
     try:
         db = get_db()
@@ -1498,7 +1866,6 @@ def check_stock(name: str, spec: str = "", qty: int = 1) -> dict:
         return _ok(results, alternatives=alts)
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Calculate price quote for a product")
 def calculate_price(name: str, spec: str, qty: int = 1) -> dict:
     try:
         results = _search_single(name, 5)
@@ -1518,7 +1885,6 @@ def calculate_price(name: str, spec: str, qty: int = 1) -> dict:
             "qty": qty, "subtotal": round(r["sell_price"] * qty, 2), "cost_total": round(r["cost_price"] * qty, 2) if r["cost_price"] else None})
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Determine which category a keyword belongs to")
 def classify_category(keyword: str) -> dict:
     try:
         db = get_db(); kw = keyword.strip()
@@ -1529,7 +1895,6 @@ def classify_category(keyword: str) -> dict:
         return _ok([], error=None)
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Find substitute or alternative products in same category")
 def get_alternative(name: str, spec: str = "") -> dict:
     try:
         db = get_db()
@@ -1539,7 +1904,6 @@ def get_alternative(name: str, spec: str = "") -> dict:
         return _ok(alts, original=dict(r))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Look up specification aliases (e.g. 4分->DN15)")
 def get_spec_synonyms(spec: str) -> dict:
     try:
         s = spec.strip(); result = {}
@@ -1549,42 +1913,36 @@ def get_spec_synonyms(spec: str) -> dict:
         return _ok(result if result else {"original": s, "synonyms": []})
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="List products below stock threshold")
 def low_stock_alert(threshold: int = 10) -> dict:
     try:
         r = get_db().execute(f"SELECT {_SEARCH_COLS} FROM products WHERE stock_qty < ? ORDER BY stock_qty ASC", (threshold,)).fetchall()
         return _ok(_rows(r), total=len(r), threshold=threshold)
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="List all products in a category")
 def get_category_products(category: str, limit: int = 20) -> dict:
     try:
         r = get_db().execute(f"SELECT {_SEARCH_COLS} FROM products WHERE category LIKE ? LIMIT ?", (f"%{category}%", limit)).fetchall()
         return _ok(_rows(r), total=len(r))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Search product by product name with synonym expansion and fuzzy matching")
 def get_product_by_name(name: str) -> dict:
     try:
         results = _search_single(name, 20)
         return _ok(results, total=len(results))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="List all products by brand")
 def get_brand_products(brand: str, limit: int = 20) -> dict:
     try:
         r = get_db().execute(f"SELECT {_SEARCH_COLS} FROM products WHERE brand LIKE ? LIMIT ?", (f"%{brand}%", limit)).fetchall()
         return _ok(_rows(r), total=len(r))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Search products within a price range")
 def get_price_range(min_price: float, max_price: float, limit: int = 20) -> dict:
     try:
         r = get_db().execute(f"SELECT {_SEARCH_COLS} FROM products WHERE sell_price>=? AND sell_price<=? ORDER BY sell_price ASC LIMIT ?", (min_price, max_price, limit)).fetchall()
         return _ok(_rows(r), total=len(r))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Get stock summary statistics by warehouse")
 def get_stock_summary(warehouse: str = "") -> dict:
     try:
         db = get_db()
@@ -1595,7 +1953,6 @@ def get_stock_summary(warehouse: str = "") -> dict:
         return _ok(_rows(db.execute(q, params).fetchall()))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Get cross-sell recommendations using knowledge base rules")
 def get_cross_sell(name: str, spec: str = "") -> dict:
     try:
         db = get_db()
@@ -1607,7 +1964,6 @@ def get_cross_sell(name: str, spec: str = "") -> dict:
         return _ok(recs, rule=mk)
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Explain what a specification means in plain language")
 def explain_spec(spec: str) -> dict:
     try:
         ss = spec.strip(); ex = []
@@ -1622,7 +1978,6 @@ def explain_spec(spec: str) -> dict:
         return _ok({"spec": ss, "explanations": ex})
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Return installation tips from knowledge base")
 def get_installation_tips(product_name: str) -> dict:
     try:
         for k, v in INSTALL_TIPS.items():
@@ -1632,31 +1987,265 @@ def get_installation_tips(product_name: str) -> dict:
         return _ok({"product": product_name, "tips": "请参考产品说明书进行安装。"})
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Calculate price for multiple items")
-def batch_price(items: list) -> dict:
+_QTY_UNITS = r'个|米|根|袋|盒|盘|条|只|片|张|卷|桶|包|支|台|套|付|斤|公斤|把|块|圈|段|捆'
+_QTY_FIRST_UNITS = r'个|米|根|袋|盘|卷|桶|包|支|台|套|付|斤|公斤|把|块|圈|段|捆'  # units that strongly signal qty-first
+
+def _parse_batch_line(line: str) -> dict | None:
+    line = line.strip().replace(",", "，").replace(";", "；")
+    if not line:
+        return None
+    # Priority 1: colon separator — 品名：数量
+    m = re.match(r'^(.+?)[：:]\s*(\d+\.?\d*)\s*(?:' + _QTY_UNITS + r')?\s*$', line)
+    if m:
+        return {"name": m.group(1).strip(), "qty": float(m.group(2))}
+    # Priority 2: qty-first — 5个 86盒 / 3根 4分管
+    m = re.match(r'^(\d+\.?\d*)\s*(?:' + _QTY_FIRST_UNITS + r')\s+(.+)$', line)
+    if m:
+        return {"name": m.group(2).strip(), "qty": float(m.group(1))}
+    # Priority 3: qty at end — 品名 10个 / 角阀×10 / 生料带 5
+    m = re.match(r'^(.+?)\s*[×Xx*]?\s*(\d+\.?\d*)\s*(?:' + _QTY_UNITS + r')?\s*$', line)
+    if m:
+        return {"name": m.group(1).strip(), "qty": float(m.group(2))}
+    return {"name": line, "qty": 1}
+
+def _find_candidates(name: str, limit: int = 5) -> list[dict]:
+    db = get_db()
+    seen = set()
+    results = []
+    # Collect colloquial expansions 2 levels deep — "王八盒"→"86盒"→"86暗盒"
+    expansions = set()
+    for t1 in _expand_colloquial(name):
+        expansions.add(t1)
+        for t2 in _expand_colloquial(t1):
+            expansions.add(t2)
+    for term in sorted(expansions, key=lambda t: len(t), reverse=True):
+        if term == name:
+            continue
+        for row in _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ?", (f"%{term}%",)).fetchall()):
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                results.append(dict(row))
+    # Progressive truncation from right — "三分PVC管" → "三分PVC" → ... → "三分"
+    for end in range(len(name) - 1, 0, -1):
+        sub = name[:end]
+        if len(sub) < 2:
+            break
+        for row in _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ?", (f"%{sub}%",)).fetchall()):
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                results.append(dict(row))
+    # jieba token search
+    tokens = [t for t in jieba.lcut(name) if len(t.strip()) >= 2]
+    for token in tokens:
+        for row in _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ?", (f"%{token}%",)).fetchall()):
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                results.append(dict(row))
+    # Sort by character-level overlap with original name
+    name_chars = set(name.lower())
+    results.sort(key=lambda r: -len(set(r["name"].lower()) & name_chars))
+    return results[:limit]
+
+def _pad(s: str, width: int) -> str:
+    """Pad string to visual width (CJK chars count as 2)."""
+    vw = sum(2 if ord(c) > 127 else 1 for c in s)
+    return s + " " * max(1, width - vw)
+
+def _trunc(s: str, max_vw: int) -> str:
+    """Truncate string to fit within max visual width."""
+    vw = 0
+    for i, c in enumerate(s):
+        vw += 2 if ord(c) > 127 else 1
+        if vw > max_vw:
+            return s[:i]
+    return s
+
+def _format_batch_reply(results: list, original_items: list[dict]) -> str:
+    """Format batch_price results into a table."""
+    lines = []
+    cols = ["编号", "名称", "规格", "售价", "进价", "库存", "数量"]
+    cw = [12, 20, 12, 7, 7, 6, 7]
+    sep = " "
+    header = sep.join(_pad(cols[i], cw[i]) for i in range(len(cols)))
+    lines.append(header)
+    lines.append("-" * len(header))
+    for i, r in enumerate(results):
+        orig = original_items[i] if i < len(original_items) else None
+        orig_name = orig.get("name", "") if orig else r.get("name", "")
+        qty = r.get("qty", 1)
+        qty_label = f"{int(qty)}个" if qty == int(qty) else f"{qty}个"
+        if r.get("found"):
+            code = r.get("sku", r.get("barcode", ""))
+            row = [
+                _trunc(code, cw[0]),
+                _trunc(r.get("name", ""), cw[1]),
+                _trunc(r.get("spec", "") or "-", cw[2]),
+                f"{r.get('unit_price', 0):.2f}",
+                f"{r.get('cost_price', 0):.2f}",
+                str(r.get("stock_qty", 0)),
+                qty_label,
+            ]
+            lines.append(sep.join(_pad(row[i], cw[i]) for i in range(len(cols))))
+        else:
+            lines.append(f"{_pad('', cw[0])}{_pad('', cw[1])}{_trunc(orig_name, cw[2]+cw[3]+cw[4]+cw[5]+cw[6]+len(sep)*5)} → 未找到")
+    gt = sum(r.get("subtotal", 0) for r in results if r.get("found"))
+    if gt > 0:
+        lines.append(f"合计: ¥{round(gt, 2)}")
+    return "\n".join(lines)
+
+@mcp.tool(description="批量查多个商品价格（多行报价单）")
+def batch_price(items_text: str) -> dict:
     try:
-        results = []; gt = 0.0
+        lines = items_text.strip().split("\n")
+        items = []
+        for line in lines:
+            item = _parse_batch_line(line)
+            if item:
+                items.append(item)
+        if not items:
+            return _err("无法解析报价文本，请确认每行格式如：品名：数量")
+        results = []; gt = 0.0; db = get_db()
         for item in items:
-            name = item.get("name", ""); spec = item.get("spec", ""); qty = item.get("qty", 1)
-            rows_list = _search_single(name, 3)
+            name = item.get("name", ""); qty = item.get("qty", 1)
+            rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? LIMIT 3", (f"%{name}%",)).fetchall())
             if not rows_list:
-                corrected_kw, _ = _correct_search_query(name)
-                if corrected_kw and corrected_kw != name:
-                    rows_list = _search_single(corrected_kw, 3)
-            if spec and rows_list:
-                exact = [r for r in rows_list if spec in (r.get("spec") or "") or spec in (r.get("name") or "")]
-                if exact:
-                    rows_list = exact
+                rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE spec LIKE ? LIMIT 3", (f"%{name}%",)).fetchall())
+            if not rows_list:
+                rows_list = _rows(db.execute(f"SELECT {_SEARCH_COLS} FROM products WHERE barcode LIKE ? LIMIT 3", (f"%{name}%",)).fetchall())
+            candidates = []
             row = rows_list[0] if rows_list else None
             if row:
                 st = round(row["sell_price"] * qty, 2); gt += st
-                results.append({"name": row["name"], "spec": row["spec"], "unit_price": row["sell_price"], "qty": qty, "subtotal": st, "found": True})
+                results.append({"name": row["name"], "spec": row.get("spec", ""), "unit_price": row["sell_price"], "qty": qty, "subtotal": st, "found": True, "unit": row.get("unit", "个"), "sku": row.get("sku", ""), "barcode": row.get("barcode", ""), "cost_price": row.get("cost_price", 0), "stock_qty": row.get("stock_qty", 0)})
             else:
-                results.append({"name": name, "spec": spec, "qty": qty, "found": False, "error": "未找到该产品"})
+                candidates = _find_candidates(name, 3)
+                if candidates:
+                    best = candidates[0]
+                    st = round(best.get("sell_price", 0) * qty, 2)
+                    if best.get("sell_price", 0) > 0:
+                        gt += st
+                    results.append({"name": best["name"], "spec": best.get("spec", ""), "unit_price": best.get("sell_price", 0), "qty": qty, "subtotal": st, "found": True, "found_note": "近似", "unit": best.get("unit", "个"), "sku": best.get("sku", ""), "barcode": best.get("barcode", ""), "cost_price": best.get("cost_price", 0), "stock_qty": best.get("stock_qty", 0)})
+                else:
+                    results.append({"name": name, "qty": qty, "found": False, "error": "未找到该产品", "candidates": []})
+        formatted_reply = _format_batch_reply(results, items)
+        return _ok({"items": results, "grand_total": round(gt, 2), "item_count": len(results)}, formatted_reply=formatted_reply, reply=formatted_reply)
+    except Exception as e: return _err(str(e))
+
+# ─── Quick Pricing (Hybrid Engine) ──────────────────────────────────
+
+_SPEC_STRIP = re.compile(r'\d+(?:\.\d+)?\s*(分|寸|mm|米|A|V|W|P|平方|位|厘|毫|微|厘)', re.I)
+
+def _qp_queries(name: str) -> list[str]:
+    qs = [name]
+    stripped = _SPEC_STRIP.sub('', name).strip()
+    if stripped and stripped != name:
+        qs.append(stripped)
+    no_lead_digit = re.sub(r'^\d+', '', stripped).strip() if stripped else ''
+    if no_lead_digit and no_lead_digit not in qs and len(no_lead_digit) >= 2:
+        qs.append(no_lead_digit)
+    return qs
+
+def _qp_fts_query(kw: str) -> str:
+    safe = kw.replace('"', ' ').strip()
+    if not safe:
+        return safe
+    terms = [t for t in re.findall(r'[\u4e00-\u9fff]+|[a-zA-Z0-9]+', safe) if t.strip()]
+    if not terms:
+        return safe
+    return ' AND '.join(terms)
+
+@lru_cache(maxsize=512)
+def _qp_fts(query: str) -> list[dict]:
+    db = get_db()
+    _pcols = ",".join(f"p.{c}" for c in _SEARCH_COLS.split(","))
+    fts_q = _qp_fts_query(query)
+    if fts_q:
+        rows = db.execute(
+            f"SELECT {_pcols} FROM products p JOIN products_fts f ON p.id=f.rowid "
+            "WHERE products_fts MATCH ? ORDER BY rank LIMIT 12",
+            (fts_q,)
+        ).fetchall()
+        if rows:
+            return _rows(rows)
+    rows = db.execute(
+        f"SELECT {_SEARCH_COLS} FROM products WHERE name LIKE ? OR spec LIKE ? LIMIT 12",
+        (f"%{query}%", f"%{query}%")
+    ).fetchall()
+    return _rows(rows)
+
+def _qp_jaccard(a: str, b: str) -> float:
+    ca = set(c.lower() for c in a if c.isalpha() or c.isdigit())
+    cb = set(c.lower() for c in b if c.isalpha() or c.isdigit())
+    if not ca or not cb:
+        return 0
+    return len(ca & cb) / len(ca | cb)
+
+def _qp_pinyin_jaccard(a: str, b: str) -> float:
+    try:
+        pa = set(pypinyin.lazy_pinyin(a))
+        pb = set(pypinyin.lazy_pinyin(b))
+        if not pa or not pb:
+            return 0
+        return len(pa & pb) / len(pa | pb)
+    except Exception:
+        return 0
+
+def _qp_category_bonus(query: str, cat: str) -> int:
+    if not cat:
+        return 0
+    for t in jieba.lcut(query.lower()):
+        if len(t) >= 2 and t in cat.lower():
+            return 20
+    return 0
+
+def _qp_score(name: str, cand: dict, qty: float) -> int:
+    j = _qp_jaccard(name, cand.get("name", ""))
+    base = round(j * 200)
+    if base < 35 and j > 0:
+        pj = _qp_pinyin_jaccard(name, cand.get("name", ""))
+        base = max(base, round(pj * 180))
+    stock = cand.get("stock_qty") or 0
+    if stock > 0:
+        base += 15
+        if stock >= qty:
+            base += 20
+    base += _qp_category_bonus(name, cand.get("category", ""))
+    return base
+
+def quick_pricing(items: list) -> dict:
+    """Enhanced batch pricing with FTS5 candidates, pinyin homophone catch,
+    category bonus, and typo pre-correction.
+    Input: [{"name": "4平方电线", "qty": 100}, ...]
+    """
+    try:
+        db = get_db(); results = []; gt = 0.0
+        for item in items:
+            name = item.get("name", "").strip(); qty = float(item.get("qty", 1))
+            if not name:
+                results.append({"query": name, "qty": qty, "found": False, "error": "空名称"})
+                continue
+            corrected, _ = _correct_search_query(name)
+            candidates = _search_single(corrected, 12)
+            if not candidates:
+                candidates = _search_single(name, 12)
+            best = None; best_score = 0
+            for c in candidates:
+                s = _qp_score(name, c, qty)
+                if s > best_score:
+                    best_score = s
+                    best = c
+            if best and best_score >= 50:
+                st = round(best["sell_price"] * qty, 2); gt += st
+                results.append({"found": True, "score": best_score, "query": name, "qty": qty,
+                    "match_name": best["name"], "match_id": best["id"], "unit_price": best["sell_price"],
+                    "subtotal": st, "stock": best.get("stock_qty", 0), "location": best.get("location", ""),
+                    "spec": best.get("spec", ""), "unit": best.get("unit", ""), "category": best.get("category", "")})
+            else:
+                results.append({"found": False, "score": best_score, "query": name, "qty": qty,
+                    "error": "未找到合适的匹配"})
         return _ok({"items": results, "grand_total": round(gt, 2), "item_count": len(results)})
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Format a complete price quote for printing")
 def format_quote(items: list) -> dict:
     try:
         db = get_db(); lines = []; total = 0.0; i = 1
@@ -1683,7 +2272,6 @@ def format_quote(items: list) -> dict:
         return _ok({"quote_text": qt, "lines": lines, "total": round(total, 2), "item_count": len(lines)})
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Find nearby products in same category with similar name")
 def get_nearby_products(category: str, name: str, limit: int = 5) -> dict:
     try:
         db = get_db()
@@ -1693,31 +2281,21 @@ def get_nearby_products(category: str, name: str, limit: int = 5) -> dict:
         return _ok(_rows(r), total=len(r))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Return server health status (db_size, record_count, uptime, vector_search)")
+@mcp.tool(description="查服务健康状态")
 def health_check() -> dict:
     try:
         db = get_db()
         cnt = db.execute("SELECT COUNT(*) FROM products").fetchone()[0]
         db_sz = os.path.getsize(DB_PATH); up = int(time.time() - START_TIME)
         h, m, s = up // 3600, (up % 3600) // 60, up % 60
-        vec_count = 0
-        vec_enabled = False
-        if _HAVE_SQLITE_VEC:
-            try:
-                vec_count = db.execute("SELECT COUNT(*) FROM products_vec").fetchone()[0]
-                vec_enabled = vec_count > 0
-            except Exception:
-                pass
         return _ok({"status": "healthy", "uptime": f"{h}h {m}m {s}s", "uptime_seconds": up,
-            "db_size_bytes": db_sz, "db_size_kb": round(db_sz / 1024, 1), "record_count": cnt, "tools_count": 33,
+            "db_size_bytes": db_sz, "db_size_kb": round(db_sz / 1024, 1), "record_count": cnt, "tools_count": 6,
             "requests_total": _request_count, "errors_total": _error_count,
-            "vector_search": vec_enabled, "vector_indexed": vec_count, "embedding_model": "BAAI/bge-small-zh-v1.5",
             "never_say_no": True, "search_cache": _search_cache.stats()})
     except Exception as e: return _err(str(e))
 
 # ─── 3 New Tools: Location Management ────────────────────────────────────────────
 
-@mcp.tool(description="Update product storage location (format: A-1-2-3 = zone-shelf-level-bin)")
 def update_location(barcode: str, location: str) -> dict:
     try:
         db = get_db()
@@ -1732,7 +2310,6 @@ def update_location(barcode: str, location: str) -> dict:
         return _ok(dict(updated))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Get product location in store by keyword search")
 def get_product_location(keyword: str) -> dict:
     try:
         results = _search_single(keyword, 5)
@@ -1748,7 +2325,6 @@ def get_product_location(keyword: str) -> dict:
         return _ok(results, total=len(results))
     except Exception as e: return _err(str(e))
 
-@mcp.tool(description="Find nearby products in same location area (e.g. 'A-1' for Zone A Rack 1)")
 def nearby_stock(location_prefix: str) -> dict:
     try:
         prefix = location_prefix.strip()
@@ -1758,23 +2334,9 @@ def nearby_stock(location_prefix: str) -> dict:
 
 # ─── 2 New Tools: Vector Search ─────────────────────────────────────────────────
 
-@mcp.tool(description="Natural language semantic search (e.g., '需要固定东西到墙上' finds expansion bolts)")
 def semantic_search(keyword: str, limit: int = 10) -> dict:
-    try:
-        kw = keyword.strip()
-        if not kw:
-            return _ok([])
-        results = _vector_search(kw, limit)
-        return _ok(results, total=len(results), keyword=kw, search_type="vector")
-    except Exception as e:
-        return _err(str(e))
+    return _ok([], total=0, note="向量搜索已移除，请用 search_products")
 
-@mcp.tool(description="""Search products by image description. Agent should FIRST use MiMo v2.5 multimodal model to understand the image,
-then extract product name/spec/features into a text description, then call this tool for structured search.
-Args:
-    image_description: MiMo-recognized image content description, including product name, spec, features etc.
-    limit: Maximum number of results to return (default 5)
-""")
 def search_by_image(image_description: str, limit: int = 5) -> dict:
     """通过图片描述搜索商品。Agent收到用户发来的图片后，先用MiMo多模态模型理解图片内容，
     提取商品名称/规格/特征，然后调用此工具进行结构化搜索。"""
@@ -1794,9 +2356,6 @@ def search_by_image(image_description: str, limit: int = 5) -> dict:
                     results.append(r)
             if len(results) >= limit:
                 break
-
-        if not results:
-            results = _vector_search(image_description, limit)
 
         if not results:
             results = _intent_search(image_description, limit)
@@ -1822,33 +2381,22 @@ def search_by_image(image_description: str, limit: int = 5) -> dict:
     except Exception as e:
         return _err(str(e))
 
-@mcp.tool(description="Report vector search index status (indexed count, model info)")
 def search_status() -> dict:
     try:
         db = get_db()
         total = db.execute("SELECT COUNT(*) FROM products").fetchone()[0]
-        indexed = 0
-        if _HAVE_SQLITE_VEC:
-            try:
-                indexed = db.execute("SELECT COUNT(*) FROM products_vec").fetchone()[0]
-            except Exception:
-                pass
         return _ok({
             "total_products": total,
-            "indexed_vectors": indexed,
-            "embedding_model": "BAAI/bge-small-zh-v1.5",
-            "vector_dim": 512,
-            "hybrid_search_enabled": _HAVE_SQLITE_VEC and _HAVE_FASTEMBED,
+            "note": "向量搜索已移除",
         })
     except Exception as e:
         return _err(str(e))
 
 # ─── 5 New Tools: Knowledge Base & Scenario Matching ──────────────────────────────
 
-@mcp.tool(description="Search hardware knowledge base for installation guides, usage tips, FAQs")
+@mcp.tool(description="查安装知识（安装指南、产品用法、材质说明）")
 def search_knowledge(query: str, limit: int = 5) -> dict:
-    """Search the hardware knowledge base. Covers installation guides, product usage tips,
-    material properties, common problems, and solutions."""
+    """Search hardware knowledge base."""
     try:
         db = get_db()
         results = []
@@ -1878,10 +2426,9 @@ def search_knowledge(query: str, limit: int = 5) -> dict:
     except Exception as e:
         return _err(str(e))
 
-@mcp.tool(description="Match a user query to known hardware store scenarios (e.g., '换水龙头', '装修厨房')")
+@mcp.tool(description="匹配场景（换水龙头、装修厨房等）")
 def match_scenario(query: str) -> dict:
-    """Identify which hardware scenario the user is describing.
-    Returns scenario details including required products, tools, and steps."""
+    """Identify which hardware scenario the user is describing."""
     try:
         db = get_db()
         results = []
@@ -1915,7 +2462,6 @@ def match_scenario(query: str) -> dict:
 
 # ─── Long-Term Memory System ─────────────────────────────────────────
 
-@mcp.tool(description="Store a memory with key-value pair for long-term recall across sessions")
 def store_memory(key: str, value: str, context: str = "") -> dict:
     """Remember something across sessions. Use unique keys like 'customer_张老板', 'order_20260620_水管'."""
     try:
@@ -1929,7 +2475,6 @@ def store_memory(key: str, value: str, context: str = "") -> dict:
     except Exception as e:
         return _err(str(e))
 
-@mcp.tool(description="Recall memories by key (supports partial match with % wildcard)")
 def recall_memory(key: str) -> dict:
     """Recall memories matching a key pattern. Use % for wildcard (e.g. 'customer_张%' finds all entries for 张老板)."""
     try:
@@ -1945,7 +2490,6 @@ def recall_memory(key: str) -> dict:
     except Exception as e:
         return _err(str(e))
 
-@mcp.tool(description="Delete a specific memory by exact key")
 def forget_memory(key: str) -> dict:
     """Permanently remove a memory by its exact key."""
     try:
@@ -1956,7 +2500,6 @@ def forget_memory(key: str) -> dict:
     except Exception as e:
         return _err(str(e))
 
-@mcp.tool(description="List all memories with optional pattern filtering (searches key and value)")
 def list_memories(pattern: str = "") -> dict:
     """List stored memories. If pattern is empty, returns latest 50. Pattern searches both key and value."""
     try:
@@ -1981,25 +2524,220 @@ def list_memories(pattern: str = "") -> dict:
     except Exception as e:
         return _err(str(e))
 
+# ─── DingTalk App Custom REST Endpoints ──────────────────────────────────────
+
+_APP_DB_INIT_LOCK = threading.Lock()
+_APP_DB_INIT_DONE = False
+
+def _ensure_app_db():
+    global _APP_DB_INIT_DONE
+    if _APP_DB_INIT_DONE:
+        return
+    with _APP_DB_INIT_LOCK:
+        if _APP_DB_INIT_DONE:
+            return
+        conn = sqlite3.connect(APP_DB_PATH)
+        conn.execute("CREATE TABLE IF NOT EXISTS sales(id INTEGER PRIMARY KEY AUTOINCREMENT, barcode TEXT, qty INTEGER, price REAL, timestamp TEXT, synced INTEGER DEFAULT 0)")
+        conn.execute("CREATE TABLE IF NOT EXISTS locations(barcode TEXT PRIMARY KEY, location TEXT, updated_at TEXT)")
+        conn.commit()
+        conn.close()
+        _APP_DB_INIT_DONE = True
+
+@mcp.custom_route("/api/sync", methods=["GET"])
+async def api_sync(request: Request) -> JSONResponse:
+    try:
+        db = sqlite3.connect(DB_PATH)
+        db.row_factory = sqlite3.Row
+        rows = db.execute("SELECT * FROM products ORDER BY id").fetchall()
+        products = [dict(r) for r in rows]
+        db.close()
+        version = hashlib.sha256(_json.dumps(products, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+        return JSONResponse({"version": version, "data": products, "full_sync_required": False})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+@mcp.custom_route("/api/agent", methods=["POST"])
+async def api_agent(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        messages = body.get("messages", [])
+        session_id = body.get("session_id", "")
+        if not messages:
+            return JSONResponse({"error": "messages required"}, status_code=400)
+        last_msg = messages[-1]["content"] if messages else ""
+
+        search_result = search_products(last_msg)
+        products = search_result.get("data", [])
+
+        kb_result = search_knowledge(last_msg)
+        kb_items = kb_result.get("data", [])
+
+        product_lines = []
+        for p in products[:8]:
+            name = p.get("name", "")
+            price = p.get("sell_price", "")
+            spec = p.get("spec", "")
+            location = p.get("location", "")
+            line = f"- {name}"
+            if price:
+                line += f" ¥{price}"
+            if spec:
+                line += f" ({spec})"
+            if location:
+                line += f" [{location}]"
+            product_lines.append(line)
+
+        kb_lines = []
+        for k in kb_items[:3]:
+            title = k.get("title", "")
+            content = k.get("content", "")
+            kline = f"- {title}"
+            if content and len(str(content)) < 200:
+                kline += f": {content}"
+            kb_lines.append(kline)
+
+        context_parts = []
+        if product_lines:
+            context_parts.append("搜到的商品：\n" + "\n".join(product_lines))
+        if kb_lines:
+            context_parts.append("相关知识：\n" + "\n".join(kb_lines))
+        context = "\n\n".join(context_parts) if context_parts else "未找到相关商品或知识。"
+
+        prompt = f"""你是五金店AI店员老王，有经验的老五金师傅。客户问什么你就直接答什么，用1-2句话自然回复，只给答案和价格，不要分点、不要编号、不要思考过程、不要问候套话。
+
+客户问：{last_msg}
+
+{context}"""
+
+        import urllib.request as _ur
+        llm_body = _json.dumps({
+            "model": LLM_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.5,
+            "max_tokens": 256
+        }).encode()
+        req = _ur.Request(
+            LLM_API_URL,
+            data=llm_body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {LLM_API_KEY}"
+            }
+        )
+        resp = _ur.urlopen(req, timeout=30)
+        resp_text = _json.loads(resp.read())["choices"][0]["message"]["content"].strip()
+
+        return JSONResponse({"response": resp_text, "products": products, "session_id": session_id})
+    except Exception as e:
+        import traceback
+        log = logging.getLogger(__name__)
+        log.error(f"[agent] LLM call failed: {e}\n{traceback.format_exc()}")
+        if products:
+            names = [p.get("name", "") for p in products[:3]]
+            fallback = f"找到 {len(products)} 个商品，例如：" + "、".join(names)
+        else:
+            fallback = "没找到相关商品"
+        return JSONResponse({"response": fallback, "products": products, "session_id": session_id})
+
+@mcp.custom_route("/api/sales/batch", methods=["POST"])
+async def api_sales_batch(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        sales = body.get("sales", [])
+        if not sales:
+            return JSONResponse({"error": "sales required"}, status_code=400)
+        _ensure_app_db()
+        conn = sqlite3.connect(APP_DB_PATH)
+        for s in sales:
+            conn.execute(
+                "INSERT INTO sales(barcode, qty, price, timestamp) VALUES (?,?,?,?)",
+                (s.get("barcode", ""), s.get("qty", 1), s.get("price", 0.0), s.get("timestamp", ""))
+            )
+        conn.commit()
+        conn.close()
+        return JSONResponse({"success": True, "accepted": len(sales)})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+@mcp.custom_route("/api/auth/exchange", methods=["POST"])
+async def api_auth_exchange(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        auth_code = body.get("authCode", "")
+        logging.getLogger(__name__).info(f"[auth] authCode received: {auth_code}")
+        return JSONResponse({"userId": "test_user", "name": "测试用户", "avatar": ""})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+@mcp.custom_route("/api/locations/batch", methods=["POST"])
+async def api_locations_batch(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        updates = body.get("updates", [])
+        if not updates:
+            return JSONResponse({"error": "updates required"}, status_code=400)
+        _ensure_app_db()
+        conn = sqlite3.connect(APP_DB_PATH)
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        for u in updates:
+            conn.execute(
+                "INSERT OR REPLACE INTO locations(barcode, location, updated_at) VALUES (?,?,?)",
+                (u.get("barcode", ""), u.get("location", ""), now)
+            )
+        conn.commit()
+        conn.close()
+        return JSONResponse({"success": True, "accepted": len(updates)})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+# ─── Starlette App with StaticFiles mount and CORS ───────────────────────────
+
+_DINGTALK_DIST = os.path.join(os.path.dirname(__file__), "dingtalk-app", "dist")
+
+def _make_starlette_app() -> Starlette:
+    mcp_http = mcp.http_app(transport="streamable-http")
+    routes = []
+    if os.path.isdir(_DINGTALK_DIST):
+        routes.append(
+            Mount("/app", app=StaticFiles(directory=_DINGTALK_DIST, html=True), name="dingtalk")
+        )
+    routes.append(Mount("/", app=mcp_http))
+    app = Starlette(routes=routes, lifespan=mcp_http.lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    return app
+
+_APP = _make_starlette_app()
+
 def main():
     _setup_logging()
     print("老王3.0 MCP Server 启动中...\n  初始化数据库...", file=sys.stderr)
     db_warmup()
+    threading.Thread(target=_prewarm_cache, daemon=True).start()
     print("老王3.0 MCP Server ready — 五金店助手已启动", file=sys.stderr)
-    logging.info("MCP Server started on :8766 with 33 tools")
-    mcp.run(transport="streamable-http", host="0.0.0.0", port=8766)
+    logging.info("MCP Server started on :18766 with 6 tools")
+    import uvicorn
+    uvicorn.run(_APP, host="0.0.0.0", port=18766, lifespan="on", log_level="info")
 
 def _setup_logging():
     log_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs")
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, "laowang3-mcp.log")
-    handler = logging.handlers.RotatingFileHandler(
+    fh = logging.handlers.RotatingFileHandler(
         log_file, maxBytes=10*1024*1024, backupCount=5, encoding="utf-8"
     )
-    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    sh = logging.StreamHandler()
+    sh.setFormatter(logging.Formatter("[MCP] %(message)s"))
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
-    logger.addHandler(handler)
+    logger.addHandler(fh)
+    logger.addHandler(sh)
 
 if __name__ == "__main__":
     main()

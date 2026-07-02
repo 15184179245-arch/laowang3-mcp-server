@@ -1,0 +1,22 @@
+{
+  "name": "老王助手",
+  "short_name": "老王助手",
+  "description": "五金店AI店员助手 - 离线可用",
+  "start_url": "/app/index.html",
+  "display": "standalone",
+  "background_color": "#1989fa",
+  "theme_color": "#1989fa",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/app/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/app/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
